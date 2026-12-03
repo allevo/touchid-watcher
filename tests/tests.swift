@@ -55,6 +55,7 @@ struct FakeProcess {
     var executable: String?
     var command: String?
     var code: CodeIdentity?
+    var signature: Result<FileSignature, Error>?
 }
 
 struct FakeProcesses: ProcessSource {
@@ -69,6 +70,9 @@ struct FakeProcesses: ProcessSource {
         return result
     }
     func code(_ pid: Int32) -> CodeIdentity? { table[pid]?.code }
+    func signature(_ executable: String) -> Result<FileSignature, Error> {
+        table.values.first { $0.executable == executable }?.signature ?? .failure(WatcherError("no signature in the fake"))
+    }
 }
 
 let home = NSHomeDirectory()
@@ -78,6 +82,11 @@ let approvedBuild = CodeIdentity(cdhash: String(repeating: "ab", count: 20), val
 let otherBuild = CodeIdentity(cdhash: String(repeating: "cd", count: 20), valid: true)
 let approvedList = ApprovedList(approvals: [Approval(cdhash: approvedBuild.cdhash, path: approvedTool, approved: "2026-12-03 12:30")])
 let agents = [KnownAgent(name: "Claude Code", executablePrefix: "\(home)/.local/share/claude/versions/")]
+let google = Signer(kind: .developerID, certificate: "Developer ID Application: Google LLC (EQHXZ8M8AV)",
+                    team: "EQHXZ8M8AV", identifier: "com.google.Chrome")
+let chromeBuild = CodeIdentity(cdhash: String(repeating: "4b", count: 20), valid: true)
+/// Chrome runs from a copy of itself, in a folder you can write.
+let chromeClone = "/private/var/folders/tp/qd8y/X/com.google.Chrome.code_sign_clone/code_sign_clone.MKq1yU/Google Chrome.app.bundle/Contents/MacOS/Google Chrome"
 
 /// example-tool run by Claude Code inside a Terminal login shell.
 let claudeChain = FakeProcesses(table: [
@@ -418,21 +427,61 @@ enum Tests {
     static func assessments() {
         test("assessment: an approved build, run by Claude Code") {
             let chain = walkChain(from: 700, in: claudeChain)
-            let result = assess(code: chain.entries.first?.code, chain: chain, approvals: approvedList.approvals, agents: agents)
+            let result = assess(code: chain.entries.first?.code, signature: chain.entries.first?.signature, chain: chain,
+                                approvals: approvedList.approvals, agents: agents)
             checkEqual(result, Assessment(partOfMacOS: false, approval: approvedList.approvals.first,
                                           agents: [AgentInChain(pid: 600, name: "Claude Code")]))
             check(!result.unapproved)
         }
         test("assessment: only valid code that is part of macOS or approved passes") {
             let macOS = CodeIdentity(cdhash: "ef", valid: true, platform: true)
-            check(!assess(code: macOS, chain: Chain(), approvals: [], agents: agents).unapproved)
-            check(!assess(code: approvedBuild, chain: Chain(), approvals: approvedList.approvals, agents: agents).unapproved)
+            check(!assess(code: macOS, signature: nil, chain: Chain(), approvals: [], agents: agents).unapproved)
+            check(!assess(code: approvedBuild, signature: .notAppleIssued, chain: Chain(), approvals: approvedList.approvals, agents: agents).unapproved)
             let invalid = CodeIdentity(cdhash: approvedBuild.cdhash, valid: false)
             let invalidMacOS = CodeIdentity(cdhash: "ef", valid: false, platform: true)
             for code in [otherBuild, invalid, invalidMacOS, nil] {
-                let result = assess(code: code, chain: Chain(), approvals: approvedList.approvals, agents: agents)
+                let result = assess(code: code, signature: .notAppleIssued, chain: Chain(), approvals: approvedList.approvals, agents: agents)
                 check(result.unapproved, "\(String(describing: code))")
             }
+        }
+        test("assessment: a program signed with a Developer ID or App Store certificate passes without approval") {
+            let signed = assess(code: chromeBuild, signature: .signed(google), chain: Chain(), approvals: [], agents: agents)
+            checkEqual(signed, Assessment(partOfMacOS: false, approval: nil, signer: google, agents: []))
+            check(!signed.unapproved)
+            let invalid = CodeIdentity(cdhash: chromeBuild.cdhash, valid: false)
+            check(assess(code: invalid, signature: .signed(google), chain: Chain(), approvals: [], agents: agents).unapproved, "invalid code")
+            check(assess(code: nil, signature: .signed(google), chain: Chain(), approvals: [], agents: agents).unapproved, "unknown code")
+            for signature: Signature? in [.notAppleIssued, .unknown("x"), nil] {
+                check(assess(code: chromeBuild, signature: signature, chain: Chain(), approvals: [], agents: agents).unapproved,
+                      "\(String(describing: signature))")
+            }
+        }
+        test("signature: the file's, only when it is the code the kernel runs") {
+            let signedFile = FileSignature(cdhash: chromeBuild.cdhash, signer: google)
+            checkEqual(runningSignature(code: chromeBuild, file: .success(signedFile)), .signed(google))
+            checkEqual(runningSignature(code: chromeBuild, file: .success(FileSignature(cdhash: chromeBuild.cdhash, signer: nil))),
+                       .notAppleIssued)
+            checkEqual(runningSignature(code: otherBuild, file: .success(signedFile)),
+                       .unknown("its file is no longer the code that runs"))
+            checkEqual(runningSignature(code: CodeIdentity(cdhash: chromeBuild.cdhash, valid: false), file: .success(signedFile)),
+                       .unknown("the kernel no longer considers its code valid"))
+            checkEqual(runningSignature(code: nil, file: .success(signedFile)), .unknown("the kernel couldn't say which code runs"))
+            checkEqual(runningSignature(code: chromeBuild, file: nil), .unknown("its executable's path is unknown"))
+            checkEqual(runningSignature(code: chromeBuild, file: .failure(WatcherError("gone"))),
+                       .unknown("its file's signature couldn't be read: gone"))
+        }
+        test("signature: read for the program that asked only, unless it is part of macOS") {
+            let table = FakeProcesses(table: [
+                91311: FakeProcess(ppid: 50, executable: chromeClone, command: "Google Chrome", code: chromeBuild,
+                                   signature: .success(FileSignature(cdhash: chromeBuild.cdhash, signer: google))),
+                50: FakeProcess(ppid: 1, executable: "/Applications/Parent.app/Contents/MacOS/Parent", command: "Parent", code: chromeBuild,
+                                signature: .success(FileSignature(cdhash: chromeBuild.cdhash, signer: google))),
+                9: FakeProcess(ppid: 1, executable: "/usr/bin/sudo", command: "sudo", code: CodeIdentity(cdhash: "ef", valid: true, platform: true),
+                               signature: .success(FileSignature(cdhash: "ef", signer: nil))),
+                1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+            ])
+            checkEqual(walkChain(from: 91311, in: table).entries.map(\.signature), [.signed(google), nil, nil])
+            checkEqual(walkChain(from: 9, in: table).entries.first?.signature, nil)
         }
         test("assessment: an agent prefix matches only inside its folder") {
             checkEqual(knownAgent("\(home)/.local/share/claude/versions/2.1.335", in: agents), "Claude Code")
@@ -453,6 +502,7 @@ enum Tests {
             var fake = claudeChain
             fake.table[700]?.executable = "/private/tmp/example-tool"
             fake.table[700]?.code = otherBuild
+            fake.table[700]?.signature = .success(FileSignature(cdhash: otherBuild.cdhash, signer: nil))
             let dialog = Dialog(timestamp: "2026-12-03 11:21:09.982287+0100", pid: 700, name: "example-tool", reason: "read TOKEN for app", matchedBy: .requestID)
             let report = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
             let text = plainText(report)
@@ -460,7 +510,8 @@ enum Tests {
             check(text.hasPrefix("==== 11:21:09  Touch ID / password dialog for pid 700 ===="), text)
             check(text.contains(#"Reason:          "read TOKEN for app""#), text)
             check(report.lines.contains(Line("Code hash:       \(otherBuild.cdhash)  (from the kernel: the code that runs)", .field)))
-            check(report.lines.contains(Line("⚠ NOT AN APPROVED BUILD: the program that asked is neither part of macOS nor a build you approved.", .warning)))
+            check(report.lines.contains(Line("Signed by:       no Developer ID or Mac App Store certificate", .field)))
+            check(report.lines.contains(Line("⚠ NOT AN APPROVED BUILD: the program that asked is not part of macOS, not signed with a Developer ID or Mac App Store certificate, and not a build you approved.", .warning)))
             check(report.lines.contains(Line("    program:  /private/tmp/example-tool", .warning)))
             check(report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)))
             check(report.lines.contains(Line("    700  target/debug/example-tool read TOKEN", .warning)))
@@ -505,7 +556,34 @@ enum Tests {
             let report = dialogReport(dialog, chain: walkChain(from: 9, in: sudo), approved: approvedList, agents: agents)
             check(!report.lines.contains { $0.style == .warning || $0.text.hasPrefix("Approved") }, plainText(report))
             check(report.lines.contains(Line("Part of macOS:   yes  (from the kernel)", .field)))
+            check(!report.lines.contains { $0.text.hasPrefix("Signed by:") }, plainText(report))
             check(!report.title.hasPrefix("⚠"))
+        }
+        test("report: a program signed with a Developer ID gets no warning, and says who signed it") {
+            func chain(_ code: CodeIdentity, _ file: FileSignature) -> Chain {
+                walkChain(from: 91311, in: FakeProcesses(table: [
+                    91311: FakeProcess(ppid: 1, executable: chromeClone, command: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --restart",
+                                       code: code, signature: .success(file)),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let signedFile = FileSignature(cdhash: chromeBuild.cdhash, signer: google)
+            let dialog = Dialog(timestamp: "", pid: 91311, name: "Google Chrome.app", reason: "fill in your password on example.com", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: chain(chromeBuild, signedFile), approved: ApprovedList(), agents: agents)
+            check(!report.lines.contains { $0.style == .warning }, plainText(report))
+            check(report.lines.contains(Line("Signed by:       Developer ID Application: Google LLC (EQHXZ8M8AV), com.google.Chrome  (Apple-issued certificate, for the code that runs)", .field)), plainText(report))
+            checkEqual(report.title, "Touch ID dialog: Google Chrome.app (pid 91311)")
+            var own = dialog
+            own.ownDialog = true
+            let drawn = dialogReport(own, chain: chain(chromeBuild, signedFile), approved: ApprovedList(), agents: agents)
+            check(!drawn.lines.contains { $0.style == .warning }, plainText(drawn))
+            let store = Signer(kind: .appStore, certificate: "Apple Mac OS Application Signing", team: "ABCDE12345", identifier: "com.example.app")
+            let storeReport = dialogReport(dialog, chain: chain(chromeBuild, FileSignature(cdhash: chromeBuild.cdhash, signer: store)),
+                                           approved: ApprovedList(), agents: agents)
+            check(storeReport.lines.contains(Line("Signed by:       Mac App Store, team ABCDE12345, com.example.app  (Apple-issued certificate, for the code that runs)", .field)), plainText(storeReport))
+            let replaced = dialogReport(dialog, chain: chain(otherBuild, signedFile), approved: ApprovedList(), agents: agents)
+            check(replaced.lines.contains(Line("Signed by:       unknown: its file is no longer the code that runs", .field)), plainText(replaced))
+            check(plainText(replaced).contains("NOT AN APPROVED BUILD") && replaced.title.hasPrefix("⚠"), plainText(replaced))
         }
         test("report: any other program gets the verdict until approved, whatever its name and reason") {
             func chain(_ code: CodeIdentity) -> Chain {
@@ -603,6 +681,26 @@ enum Tests {
             checkEqual(running?.cdhash, try fileCDHash(me))
             checkEqual(walkChain(from: getpid(), in: LiveProcesses()).entries.first?.code, running)
             check((try? fileCDHash(fixtures.appendingPathComponent("coreauthd-macos26.ndjson").path)) == nil, "a text file has no code hash")
+        }
+        test("live: this test, signed by the linker only, has no Apple-issued certificate") {
+            let me = realpath(CommandLine.arguments[0], nil).map { path in defer { free(path) }; return String(cString: path) } ?? ""
+            let file = try fileSignature(me)
+            checkEqual(file.signer, nil)
+            checkEqual(file.cdhash, try fileCDHash(me))
+            checkEqual(walkChain(from: getpid(), in: LiveProcesses()).entries.first?.signature, .notAppleIssued)
+            check((try? fileSignature(fixtures.appendingPathComponent("coreauthd-macos26.ndjson").path)) == nil, "a text file has no signature")
+        }
+        let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if FileManager.default.fileExists(atPath: chrome) {
+            test("live: Chrome's file is signed with Google's Developer ID") {
+                let signer = try fileSignature(chrome).signer
+                checkEqual(signer?.kind, .developerID)
+                checkEqual(signer?.team, "EQHXZ8M8AV")
+                checkEqual(signer?.identifier, "com.google.Chrome")
+                checkEqual(signer?.certificate, "Developer ID Application: Google LLC (EQHXZ8M8AV)")
+            }
+        } else {
+            print("skip  live: Chrome's signature (Chrome is not installed)")
         }
     }
 }

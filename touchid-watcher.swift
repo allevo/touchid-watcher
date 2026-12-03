@@ -7,7 +7,8 @@
 // of going quiet.
 //
 // What it trusts lives where a program running as you can't change it: the kernel's facts
-// about each process, and this binary and the list of approved builds, owned by root.
+// about each process, this binary and the list of approved builds, owned by root, and
+// Apple's root certificate, built into macOS, for programs signed with a Developer ID.
 
 import AppKit
 import Darwin
@@ -446,6 +447,32 @@ struct CodeIdentity: Equatable {
     var platform = false
 }
 
+/// Who signed a program outside macOS, with a certificate Apple issued: a Developer ID
+/// (Apple checks who buys one) or the Mac App Store's.
+struct Signer: Equatable {
+    enum Kind: Equatable { case developerID, appStore }
+    var kind: Kind
+    /// The leaf certificate's name, e.g. "Developer ID Application: Google LLC (EQHXZ8M8AV)".
+    var certificate: String
+    var team: String?
+    var identifier: String?
+}
+
+/// What an executable file's signature says.
+struct FileSignature: Equatable {
+    var cdhash: String
+    /// Nil when no Developer ID or Mac App Store certificate signed it.
+    var signer: Signer?
+}
+
+/// The signature of the code a process runs.
+enum Signature: Equatable {
+    case signed(Signer)
+    /// Valid code, but no Developer ID or Mac App Store certificate signed it.
+    case notAppleIssued
+    case unknown(String)
+}
+
 protocol ProcessSource {
     func facts(_ pid: Int32) -> ProcessFacts?
     /// The executable's path as the kernel knows it, which the process can't rewrite.
@@ -453,6 +480,7 @@ protocol ProcessSource {
     /// The command lines, which each process can rewrite.
     func commandLines(_ pids: [Int32]) -> [Int32: String]
     func code(_ pid: Int32) -> CodeIdentity?
+    func signature(_ executable: String) -> Result<FileSignature, Error>
 }
 
 func hex(_ bytes: some Sequence<UInt8>) -> String {
@@ -518,6 +546,63 @@ struct LiveProcesses: ProcessSource {
         }
         return result
     }
+
+    func signature(_ executable: String) -> Result<FileSignature, Error> {
+        Result { try fileSignature(executable) }
+    }
+}
+
+private func requirement(_ text: String) -> SecRequirement {
+    var requirement: SecRequirement?
+    let status = SecRequirementCreateWithString(text as CFString, [], &requirement)
+    guard status == errSecSuccess, let requirement else { fatalError("can't compile \(text): status \(status)") }
+    return requirement
+}
+
+/// Certificates that Apple's root, built into macOS, vouches for, with the marks Apple puts
+/// on a Developer ID or Mac App Store certificate. `anchor apple generic` checks the chain
+/// against that built-in root, never against trust settings you can edit. Free Apple
+/// Development certificates, which anyone with an Apple ID gets, match neither.
+private let signerRequirements: [(kind: Signer.Kind, requirement: SecRequirement)] = [
+    (.developerID, requirement("anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")),
+    (.appStore, requirement("anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] exists")),
+]
+
+/// What the signature of an executable file says. Only the signature over its code
+/// directory is checked, not the pages it lists: the kernel checks the running pages.
+func fileSignature(_ path: String) throws -> FileSignature {
+    var code: SecStaticCode?
+    var status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code)
+    guard status == errSecSuccess, let code else { throw WatcherError("\(path) is not signed code (status \(status))") }
+    let flags = SecCSFlags(rawValue: kSecCSDoNotValidateExecutable | kSecCSDoNotValidateResources)
+    status = SecStaticCodeCheckValidity(code, flags, nil)
+    guard status == errSecSuccess else { throw WatcherError("the signature of \(path) is not valid (status \(status))") }
+    var info: CFDictionary?
+    status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
+    guard status == errSecSuccess, let info = info as? [String: Any],
+          let hash = info[kSecCodeInfoUnique as String] as? Data
+    else { throw WatcherError("can't read the signature of \(path) (status \(status))") }
+    let kind = signerRequirements.first { SecStaticCodeCheckValidity(code, flags, $0.requirement) == errSecSuccess }?.kind
+    let leaf = (info[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first
+    return FileSignature(cdhash: hex(hash), signer: kind.map { kind in
+        Signer(kind: kind,
+               certificate: leaf.flatMap { SecCertificateCopySubjectSummary($0) as String? } ?? "unnamed certificate",
+               team: info[kSecCodeInfoTeamIdentifier as String] as? String,
+               identifier: info[kSecCodeInfoIdentifier as String] as? String)
+    })
+}
+
+/// The signature of the code a process runs: its file's, but only when the kernel runs
+/// exactly the code that signature covers. Anyone can replace the file; not the kernel's hash.
+func runningSignature(code: CodeIdentity?, file: Result<FileSignature, Error>?) -> Signature {
+    guard let code else { return .unknown("the kernel couldn't say which code runs") }
+    guard code.valid else { return .unknown("the kernel no longer considers its code valid") }
+    switch file {
+    case nil: return .unknown("its executable's path is unknown")
+    case .failure(let error): return .unknown("its file's signature couldn't be read: \(error)")
+    case .success(let file) where file.cdhash != code.cdhash: return .unknown("its file is no longer the code that runs")
+    case .success(let file): return file.signer.map(Signature.signed) ?? .notAppleIssued
+    }
 }
 
 struct ChainEntry: Equatable {
@@ -527,6 +612,8 @@ struct ChainEntry: Equatable {
     var command: String?
     /// Read for the first process only: the one that asked.
     var code: CodeIdentity?
+    /// Read for the first process only, unless it is part of macOS.
+    var signature: Signature?
 }
 
 struct Chain: Equatable {
@@ -550,9 +637,14 @@ func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> 
            let started = facts?.started, started > childStarted {
             chain.notes.append("pid \(pid) started after its child \(child.pid), so the pid was probably reused: from pid \(pid) up, these are not the real ancestors.")
         }
-        chain.entries.append(ChainEntry(
-            pid: pid, facts: facts, executable: source.executable(pid),
-            code: chain.entries.isEmpty ? source.code(pid) : nil))
+        var entry = ChainEntry(pid: pid, facts: facts, executable: source.executable(pid))
+        if chain.entries.isEmpty {
+            entry.code = source.code(pid)
+            if entry.code?.platform != true {
+                entry.signature = runningSignature(code: entry.code, file: entry.executable.map(source.signature))
+            }
+        }
+        chain.entries.append(entry)
         guard let facts else {
             chain.notes.append("pid \(pid) has exited, so the chain stops there.")
             break
@@ -727,9 +819,13 @@ struct Assessment: Equatable {
     var partOfMacOS: Bool
     /// The approval whose code hash the program that asked runs, if its code is still valid.
     var approval: Approval?
+    /// The Developer ID or Mac App Store certificate that signed the code that runs. It
+    /// says who made the program, not that it is safe: it only spares the red warning.
+    var signer: Signer?
     var agents: [AgentInChain]
-    /// Neither part of macOS nor an approved build, or the kernel couldn't say which.
-    var unapproved: Bool { !partOfMacOS && approval == nil }
+    /// Not part of macOS, not signed with an Apple-issued certificate and not an approved
+    /// build, or the kernel couldn't say.
+    var unapproved: Bool { !partOfMacOS && signer == nil && approval == nil }
 }
 
 func agentsInChain(_ chain: Chain, _ agents: [KnownAgent]) -> [AgentInChain] {
@@ -739,10 +835,15 @@ func agentsInChain(_ chain: Chain, _ agents: [KnownAgent]) -> [AgentInChain] {
 }
 
 /// `code` is the kernel's view of the program that asked; nil when it couldn't be read.
-func assess(code: CodeIdentity?, chain: Chain, approvals: [Approval], agents: [KnownAgent]) -> Assessment {
-    Assessment(
-        partOfMacOS: code.map { $0.platform && $0.valid } ?? false,
-        approval: code.flatMap { code in code.valid ? approvals.first { $0.cdhash == code.cdhash } : nil },
+/// `signature` is that of the code it runs, as `runningSignature` checks it.
+func assess(code: CodeIdentity?, signature: Signature?, chain: Chain, approvals: [Approval], agents: [KnownAgent]) -> Assessment {
+    let valid = code?.valid == true
+    var signer: Signer?
+    if valid, case .signed(let found) = signature { signer = found }
+    return Assessment(
+        partOfMacOS: valid && code?.platform == true,
+        approval: valid ? approvals.first { $0.cdhash == code?.cdhash } : nil,
+        signer: signer,
         agents: agentsInChain(chain, agents))
 }
 
@@ -808,9 +909,24 @@ func describe(_ code: CodeIdentity?) -> String {
     return code.valid ? code.cdhash : "\(code.cdhash), but the kernel no longer considers this code valid"
 }
 
+func describe(_ signature: Signature?) -> String {
+    switch signature {
+    case nil: return "unknown"
+    case .notAppleIssued: return "no Developer ID or Mac App Store certificate"
+    case .unknown(let why): return "unknown: \(visible(why))"
+    case .signed(let signer):
+        let who = switch signer.kind {
+        case .developerID: [signer.certificate, signer.identifier]
+        case .appStore: ["Mac App Store", signer.team.map { "team " + $0 }, signer.identifier]
+        }
+        return who.compactMap { $0.map(visible) }.joined(separator: ", ") + "  (Apple-issued certificate, for the code that runs)"
+    }
+}
+
 func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents: [KnownAgent]) -> Report {
     let caller = chain.entries.first { $0.pid == dialog.pid }
-    let assessment = assess(code: caller?.code, chain: chain, approvals: approved.approvals, agents: agents)
+    let assessment = assess(code: caller?.code, signature: caller?.signature, chain: chain,
+                            approvals: approved.approvals, agents: agents)
     var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  Touch ID / password dialog for pid \(dialog.pid)", .title)]
     if dialog.ownDialog {
         lines.append(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field))
@@ -824,6 +940,9 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     }
     lines.append(Line("Code hash:       \(describe(caller?.code))  (from the kernel: the code that runs)", .field))
     lines.append(Line("Part of macOS:   \(caller?.code.map { $0.platform ? "yes" : "no" } ?? "unknown")  (from the kernel)", .field))
+    if caller?.code?.platform != true {
+        lines.append(Line("Signed by:       \(describe(caller?.signature))", .field))
+    }
     lines.append(Line("", .plain))
     var verdict = false
     if dialog.ownDialog, assessment.unapproved {
@@ -837,7 +956,7 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
         verdict = true
     }
     if assessment.unapproved {
-        lines.append(Line("⚠ NOT AN APPROVED BUILD: the program that asked is neither part of macOS nor a build you approved.", .warning))
+        lines.append(Line("⚠ NOT AN APPROVED BUILD: the program that asked is not part of macOS, not signed with a Developer ID or Mac App Store certificate, and not a build you approved.", .warning))
         lines.append(Line("    program:  \(caller?.executable.map(visible) ?? "unknown, the process wasn't found")", .warning))
         if approved.approvals.isEmpty, approved.problem == nil {
             lines.append(Line("    No build is approved yet.", .warning))

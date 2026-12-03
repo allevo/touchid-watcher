@@ -51,7 +51,7 @@ install: build/touchid-watcher
 	launchctl bootstrap $(DOMAIN) $(PLIST) || { sleep 2; launchctl bootstrap $(DOMAIN) $(PLIST); } \
 		|| sudo launchctl bootstrap $(DOMAIN) $(PLIST)
 	@echo "installed; it logs to $(LOG)"
-	@echo "approve each program you trust with: make approve FILE=path/to/program"
+	@echo "approve each unsigned program you trust with: make approve FILE=path/to/program"
 
 # Approves the build at FILE: run it again after the program is rebuilt or updated.
 approve:

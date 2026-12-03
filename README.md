@@ -23,7 +23,11 @@ Any program running as you can edit your files, so the watcher trusts only:
 - files that root owns, in folders only root can write: its own binary
   (`/usr/local/bin/touchid-watcher`), its LaunchAgent
   (`/Library/LaunchAgents/local.touchid-watcher.plist`) and the list of builds you approved
-  (`/Library/Application Support/touchid-watcher/approved.json`).
+  (`/Library/Application Support/touchid-watcher/approved.json`);
+- Apple's root certificate, built into macOS, to tell who signed a program outside macOS
+  with a Developer ID or Mac App Store certificate. The check never consults trust
+  settings you can edit, and it counts only when the signature covers the code hash the
+  kernel reports.
 
 It checks this every time it reads the approved list, and checks its own binary at
 startup. When a program running as you could change one of these files, it says so in a
@@ -39,7 +43,7 @@ Needs macOS 26 (tested on Darwin 25.6) and Swift (Xcode or the Command Line Tool
 ```sh
 make test        # tests that need no dialog
 make install     # asks for your password: root owns what it installs
-make approve FILE=path/to/program   # once for each program outside macOS you trust
+make approve FILE=path/to/program   # for each unsigned program you trust, after each build
 make e2e         # a real dialog from a program you never approved: its window must say so
 ```
 
@@ -53,16 +57,23 @@ The LaunchAgent starts at login and logs to `~/Library/Logs/touchid-watcher.log`
 
 ## Approving programs
 
-A dialog from a program that is part of macOS (sudo, System Settings) gets no verdict: the
-kernel's platform-binary flag says its code is Apple's own. Every other program gets a red
-**NOT AN APPROVED BUILD** until you approve its exact build. Neither its file name nor its
-reason proves anything, and an agent can rebuild a tool you build yourself from any code.
+Every dialog gets a window. Whether the window also shows the red **NOT AN APPROVED BUILD**
+depends on the program that asked:
+
+- **Part of macOS** (sudo, System Settings): no warning. The kernel's platform-binary flag
+  says its code is Apple's own.
+- **Signed with a Developer ID or Mac App Store certificate** (Chrome, most apps you
+  download or buy): no warning, and nothing to approve, through every update. The window
+  says who signed it. This tells you who made the program, not that it is safe: see
+  [Known limits](#known-limits).
+- **Anything else**, such as a tool you build yourself: the warning, until you approve its
+  exact build. Neither its file name nor its reason proves anything, and an agent can
+  rebuild a tool you build yourself from any code.
 
 To approve a build:
 
 ```sh
 sudo /usr/local/bin/touchid-watcher approve path/to/program
-sudo /usr/local/bin/touchid-watcher approve "/Applications/Google Chrome.app"
 ```
 
 or `make approve FILE=…`, which runs the same command. Approving records the program's
@@ -98,6 +109,7 @@ Name in dialog:  "example-tool"  (the executable's file name)
 Reason:          "store TOKEN for example-app"  (written by the program that asked)
 Code hash:       9f3c…  (from the kernel: the code that runs)
 Part of macOS:   no  (from the kernel)
+Signed by:       no Developer ID or Mac App Store certificate
 
 Approved build: approved 2026-12-03 12:30 as /Users/you/src/example-tool/target/debug/example-tool
 
@@ -109,6 +121,22 @@ Process chain (the program that asked first, then who started it):
   70157  login -pfl you /bin/bash -c exec -la zsh /bin/zsh  [root]
          executable: /usr/bin/login
     965  /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+      1  /sbin/launchd  [root]
+```
+
+Chrome filling in a password, with no warning because Google signed it:
+
+```
+==== 17:49:36  Touch ID / password dialog for pid 91311 ====
+Name in dialog:  "Google Chrome.app"  (the executable's file name)
+Reason:          "inserire la tua password su example.com"  (written by the program that asked)
+Code hash:       4b6c…  (from the kernel: the code that runs)
+Part of macOS:   no  (from the kernel)
+Signed by:       Developer ID Application: Google LLC (EQHXZ8M8AV), com.google.Chrome  (Apple-issued certificate, for the code that runs)
+
+Process chain (the program that asked first, then who started it):
+  91311  /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --restart
+         executable: /private/var/folders/…/com.google.Chrome.code_sign_clone/…/Google Chrome
       1  /sbin/launchd  [root]
 ```
 
@@ -130,6 +158,7 @@ What each part shows, and who controls it:
 | Reason | the program that asked | Yes |
 | Code hash | the kernel | No, for the code it runs (but see injection under [Known limits](#known-limits)) |
 | Part of macOS | the kernel's platform-binary flag | No |
+| Signed by | the signature of the file at `executable:`, counted only if it covers the kernel's code hash | No: Apple issues the certificate. But anyone can buy a Developer ID |
 | `executable:` | the kernel (`proc_pidpath`) | No, but any program running as you can replace the file at that path |
 | command line | `ps` | Yes: a process can rewrite its own command line |
 | `[root]` | the process's owner, shown when it isn't you | No |
@@ -137,13 +166,16 @@ What each part shows, and who controls it:
 The executable path is shown on its own line whenever the command line doesn't start with
 it. Some apps run from a copy of themselves: Chrome runs from a clone under
 `/private/var/folders/…/com.google.Chrome.code_sign_clone/`, not from `/Applications`. The
-code hash is what identifies the build.
+code hash is what identifies the build. A program running as you can write that folder,
+but it can't make a file there that is signed by Google and matches different code.
 
 Highlights:
 
-- **⚠ NOT AN APPROVED BUILD** (red): the program that asked is neither part of macOS nor
-  running a build you approved. It also appears when the kernel no longer considers the
-  program's code valid, or couldn't report on it.
+- **⚠ NOT AN APPROVED BUILD** (red): the program that asked is not part of macOS, not
+  signed with a Developer ID or Mac App Store certificate, and not running a build you
+  approved. It also appears when the kernel no longer considers the program's code valid
+  or couldn't report on it, and when `Signed by` is `unknown`: for example, when the file
+  at the program's path is no longer the code that runs.
 - **⚠ KNOWN AGENT IN CHAIN** (orange): a process in the chain runs a known agent's
   executable (Claude Code: anything under `~/.local/share/claude/versions/`). It shows that
   an agent is in the chain. The absence of the highlight doesn't prove that none is: an
@@ -165,8 +197,8 @@ Code hash:       …  (from the kernel: the code that runs)
 Part of macOS:   yes  (from the kernel)
 ```
 
-When such a program is neither part of macOS nor approved, a red **⚠ OWN DIALOG FROM A
-PROGRAM OUTSIDE MACOS** adds that whatever the dialog shows, the program wrote it.
+When such a program would get NOT AN APPROVED BUILD, a red **⚠ OWN DIALOG FROM A PROGRAM
+OUTSIDE MACOS** adds that whatever the dialog shows, the program wrote it.
 
 The lock screen is recognized by kernel facts only: the program is
 `/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow` and its code is
@@ -238,6 +270,13 @@ watcher reads the chain:
 - the executable path comes from `proc_pidpath`;
 - the code hash, validity and platform flag of the program that asked come from the
   kernel (`csops`);
+- for a program outside macOS, the watcher reads the signature of the file at its
+  executable path. It verifies the signature over the code directory and checks it against
+  two requirements: Developer ID (`anchor apple generic` and Apple's Developer ID marks on
+  the certificates) and Mac App Store. It counts only if the file's code hash equals the
+  kernel's. The file's pages aren't hashed again, because the kernel checks the running
+  pages against that code directory. Free Apple Development certificates match neither
+  requirement;
 - command lines come from one `ps -ww` call. `ps` is setuid root, so it can also read the
   arguments of root's processes.
 
@@ -260,8 +299,12 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
   - the approved list: the ownership checks on the file and every folder above it, and
     saving and reading it back;
   - escaping of hostile text;
+  - signatures: a file's signature counts only when it covers the kernel's code hash and
+    the code is valid; signed programs get no warning and say who signed them;
   - live: the test's own chain up to launchd, the kernel's code hash of the running test
-    equal to the hash computed from its file, and launchd reported as part of macOS.
+    equal to the hash computed from its file, launchd reported as part of macOS, the test
+    (signed by the linker only) without an Apple-issued certificate, and, if Chrome is
+    installed, Chrome's file signed with Google's Developer ID.
 - `make e2e` builds `touchid-watcher-e2e`, a program you never approved that asks the way
   a command-line tool guarding a Secure Enclave key does (`evaluateAccessControl`,
   `.useKeyKeyExchange`). It raises a real dialog that closes by itself after 20 s, then
@@ -289,6 +332,16 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
   so the build could show a truthful-looking reason and do something else. Signing your
   own tools with the hardened runtime (`codesign -s - -o runtime` after the build) closes
   this. Notarized apps must already use it.
+- **A signature says who made a program, not that it is safe.** Anyone can buy a Developer
+  ID, so no warning is not a verdict. An agent can download any signed program, or run a
+  signed one that executes code of its choosing (python.org's Python, an Electron app in
+  Node mode, an app without the hardened runtime), and its dialog shows no red. The
+  `Signed by` line and the chain are the evidence.
+- **Revoked certificates still count.** Checking for revocation would need the network at
+  every dialog.
+- **Programs under Rosetta.** For a universal binary, the watcher reads the signature of
+  your Mac's own architecture. If the program runs its Intel code under Rosetta, the hashes
+  differ, so it shows `Signed by: unknown` and the red warning.
 - **An approved build can be run by anyone.** Approval says the code is the one you
   trust, not that you started it: an agent can run an approved program. That's what the
   chain is for.
