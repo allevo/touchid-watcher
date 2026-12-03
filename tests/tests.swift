@@ -1,0 +1,608 @@
+// Tests that need no real dialog. Built together with the tool's source:
+//   swiftc -parse-as-library -D TESTING touchid-watcher.swift tests/tests.swift
+
+import Foundation
+
+var failures = 0
+var currentTest = ""
+
+func check(_ condition: Bool, _ message: @autoclosure () -> String = "", line: Int = #line) {
+    if !condition {
+        failures += 1
+        print("    line \(line): \(message())")
+    }
+}
+
+func checkEqual<T: Equatable>(_ actual: T, _ expected: T, line: Int = #line) {
+    check(actual == expected, "got \(actual)\n      expected \(expected)", line: line)
+}
+
+func test(_ name: String, _ body: () throws -> Void) {
+    currentTest = name
+    let before = failures
+    do { try body() } catch {
+        failures += 1
+        print("    threw \(error)")
+    }
+    print(failures == before ? "ok    \(name)" : "FAIL  \(name)")
+}
+
+let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("fixtures")
+
+/// A log entry as coreauthd writes it, with the format string that matches its message.
+func event(_ message: String, at timestamp: String = "2026-12-03 11:21:09.000000+0100", format: String?? = nil) -> LogEvent {
+    let guessed = knownFormats.first { known in
+        let head = known.prefix { $0 != "%" && $0 != " " && $0 != ":" }
+        return message.hasPrefix(head)
+    }
+    return LogEvent(timestamp: timestamp, format: format ?? guessed, message: message)
+}
+
+func request(_ rid: UInt64, pid: Int32, options: String) -> String {
+    "evaluateACL:c0512a8 operation:5 options:{\n\(options)}, uiDelegate:0 on ContextProxy[\(pid):1:95342:3632] rid:\(rid)"
+}
+
+func showing(_ rid: UInt64, pid: Int32) -> String {
+    "showing UI: <LACRemoteUIParams ID:\(rid)-95498-0, SU: 0, Siri: 0, uid: 501, pid: \(pid), lsai: 0>"
+}
+
+let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+struct FakeProcess {
+    var ppid: Int32
+    var uid: uid_t = getuid()
+    var started: Double = 0
+    var executable: String?
+    var command: String?
+    var code: CodeIdentity?
+}
+
+struct FakeProcesses: ProcessSource {
+    var table: [Int32: FakeProcess]
+    func facts(_ pid: Int32) -> ProcessFacts? {
+        table[pid].map { ProcessFacts(ppid: $0.ppid, uid: $0.uid, started: $0.started) }
+    }
+    func executable(_ pid: Int32) -> String? { table[pid]?.executable }
+    func commandLines(_ pids: [Int32]) -> [Int32: String] {
+        var result: [Int32: String] = [:]
+        for pid in pids { result[pid] = table[pid]?.command }
+        return result
+    }
+    func code(_ pid: Int32) -> CodeIdentity? { table[pid]?.code }
+}
+
+let home = NSHomeDirectory()
+let claude = "\(home)/.local/share/claude/versions/2.1.335"
+let approvedTool = "\(home)/src/example-tool/target/debug/example-tool"
+let approvedBuild = CodeIdentity(cdhash: String(repeating: "ab", count: 20), valid: true)
+let otherBuild = CodeIdentity(cdhash: String(repeating: "cd", count: 20), valid: true)
+let approvedList = ApprovedList(approvals: [Approval(cdhash: approvedBuild.cdhash, path: approvedTool, approved: "2026-12-03 12:30")])
+let agents = [KnownAgent(name: "Claude Code", executablePrefix: "\(home)/.local/share/claude/versions/")]
+
+/// example-tool run by Claude Code inside a Terminal login shell.
+let claudeChain = FakeProcesses(table: [
+    700: FakeProcess(ppid: 650, started: 70, executable: approvedTool, command: "target/debug/example-tool read TOKEN", code: approvedBuild),
+    650: FakeProcess(ppid: 600, started: 65, executable: "/bin/zsh", command: "/bin/zsh -c example-tool read TOKEN"),
+    600: FakeProcess(ppid: 500, started: 60, executable: claude, command: "claude"),
+    500: FakeProcess(ppid: 400, started: 50, executable: "/bin/zsh", command: "-zsh"),
+    400: FakeProcess(ppid: 965, uid: 0, started: 40, executable: "/usr/bin/login", command: "login -pfl user /bin/bash -c exec -la zsh /bin/zsh"),
+    965: FakeProcess(ppid: 1, started: 9, executable: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                     command: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+    1: FakeProcess(ppid: 0, uid: 0, started: 1, executable: "/sbin/launchd", command: "/sbin/launchd"),
+])
+
+func dialogs(_ findings: [Finding]) -> [Dialog] {
+    findings.compactMap { if case .dialog(let dialog) = $0 { dialog } else { nil } }
+}
+
+@main
+enum Tests {
+    static func main() {
+        recordedLog()
+        recordedOwnDialogs()
+        logLines()
+        options()
+        messages()
+        correlation()
+        chains()
+        approvedLists()
+        assessments()
+        reports()
+        liveProcesses()
+        print(failures == 0 ? "\nall tests passed" : "\n\(failures) check(s) failed")
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    static func recordedLog() {
+        test("recorded macOS 26 log: a command-line tool's five dialogs and nothing else") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("coreauthd-macos26.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(found.count, shown.count)
+            checkEqual(shown.map(\.pid), [51957, 52081, 55265, 55492, 55989])
+            checkEqual(shown.map(\.reason), [
+                "store TOKEN for example-app", "read TOKEN for example-app",
+                "store TOKEN for example-app", "store TOKEN for example-app", "store TOKEN for example-app",
+            ])
+            checkEqual(shown.map(\.name), ["example-tool", "launch", "example-tool", "example-tool", "example-tool"])
+            checkEqual(shown.map(\.matchedBy), Array(repeating: ReasonMatch.requestID, count: 5))
+            checkEqual(shown.last?.timestamp, "2026-12-03 11:21:09.982540+0100")
+        }
+    }
+
+    static func recordedOwnDialogs() {
+        test("recorded macOS 26 log: lock screen, System Settings and Chrome") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("coreauthd-own-dialogs.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(found.count, shown.count)
+            checkEqual(shown.map(\.pid), [729, 729, 4811, 91311])
+            checkEqual(shown.map(\.ownDialog), [true, true, true, false])
+            checkEqual(shown[2].texts, ["1021": "Elementi login", "1029": "Usa Touch\u{a0}ID per modificare le impostazioni del sistema."])
+            checkEqual(shown[3].reason, "inserire la tua password su example.com")
+            checkEqual(shown[3].name, "Google Chrome.app")
+        }
+    }
+
+    static func logLines() {
+        test("log lines: banner, summary, unreadable lines and events") {
+            checkEqual(parseLogLine(#"Filtering the log data using "process == \"coreauthd\"""#), .banner)
+            checkEqual(parseLogLine(#"{"count": 232, "finished": 1}"#), .nothing)
+            checkEqual(parseLogLine("   "), .nothing)
+            checkEqual(parseLogLine("garbage"), .unreadable(kind: "not JSON", text: "garbage"))
+            checkEqual(parseLogLine(#"{"eventType":"lossEvent"}"#), .unreadable(kind: "lossEvent", text: #"{"eventType":"lossEvent"}"#))
+            checkEqual(
+                parseLogLine(#"{"timestamp":"t","formatString":"showing UI: %{public}@","eventMessage":"showing UI: x"}"#),
+                .event(LogEvent(timestamp: "t", format: "showing UI: %{public}@", message: "showing UI: x")))
+        }
+    }
+
+    static func options() {
+        test("options: quoted and bare values") {
+            checkEqual(parseOptions("{\n    1096 = 1;\n    2 = \"store TOKEN for app\";\n}"), ["1096": "1", "2": "store TOKEN for app"])
+            checkEqual(parseOptions("{\n    2 = TOKEN;\n}"), ["2": "TOKEN"])
+            checkEqual(parseOptions("{\n}"), [:])
+        }
+        test("options: escapes, non-ASCII and emoji") {
+            let text = #"{ 2 = "say \"hi\" \\ caf\U00e9 \Ud83d\ude00\nnext \101"; }"#
+            checkEqual(parseOptions(text)?["2"], "say \"hi\" \\ café 😀\nnext A")
+        }
+        test("options: nested values are skipped, quotes inside them respected") {
+            checkEqual(parseOptions(#"{ 5 = { a = "}"; }; 7 = (1, 2); 9 = <00ff>; 2 = "x"; }"#)?["2"], "x")
+        }
+        test("options: a reason can't add entries of its own") {
+            checkEqual(parseOptions(#"{ 2 = "a\"; 1000 = 1; 2 = \"b"; }"#), ["2": #"a"; 1000 = 1; 2 = "b"#])
+        }
+        test("options: broken text is rejected") {
+            checkEqual(parseOptions(#"{ 2 = "unterminated"#), nil)
+            checkEqual(parseOptions("{ 2 = x }"), nil)
+            checkEqual(parseOptions("2 = x;"), nil)
+        }
+    }
+
+    static func messages() {
+        test("messages: showing UI") {
+            checkEqual(parseMessage(showing(102172, pid: 55989)), .showingUI(requestID: 102172, pid: 55989))
+            checkEqual(parseMessage("showing UI: <Other pid: 7>"), .showingUI(requestID: nil, pid: 7))
+            checkEqual(parseMessage("showing UI: something new"), nil)
+        }
+        test("messages: requests, interactive or not") {
+            checkEqual(parseMessage(request(102172, pid: 55989, options: "    1096 = 1;\n    2 = \"store TOKEN for example-app\";\n")),
+                       .request(Request(id: 102172, pid: 55989, reason: "store TOKEN for example-app", interactive: true,
+                                        texts: ["2": "store TOKEN for example-app"])))
+            checkEqual(parseMessage("evaluateACL:c0512a8 operation: options:{\n}, uiDelegate:0 on ContextProxy[57674:10:95356:3646] rid:102194"),
+                       .request(Request(id: 102194, pid: 57674, reason: nil, interactive: true)))
+            checkEqual(parseMessage("evaluatePolicy:1 options:{\n    1000 = 1;\n    1096 = 1;\n}, uiDelegate:0 on ContextProxy[87410:2094:95363:3653] rid:102274"),
+                       .request(Request(id: 102274, pid: 87410, reason: nil, interactive: false)))
+        }
+        test("messages: a dialog the program draws itself") {
+            let text = "evaluatePolicy:1008 options:{\n    1029 = \"Usa Touch\\U00a0ID\";\n    1043 = 1;\n    1021 = \"Elementi login\";\n    1023 = 3;\n}, uiDelegate:1 on ContextProxy[4811:1:95896:4188] rid:105076"
+            checkEqual(parseMessage(text), .request(Request(
+                id: 105076, pid: 4811, reason: nil, interactive: true, drawsOwnDialog: true,
+                texts: ["1029": "Usa Touch\u{a0}ID", "1021": "Elementi login"])))
+        }
+        test("correlation: a dialog the program draws is reported at once, unless not interactive") {
+            let correlator = Correlator()
+            let own = "evaluatePolicy:1 options:{\n    1023 = 0;\n}, uiDelegate:1 on ContextProxy[729:0:171:4093] rid:740"
+            checkEqual(dialogs(correlator.handle(event(own), at: t0)).map(\.ownDialog), [true])
+            let quiet = "evaluatePolicy:1 options:{\n    1000 = 1;\n}, uiDelegate:1 on ContextProxy[729:0:171:4093] rid:741"
+            checkEqual(correlator.handle(event(quiet), at: t0), [])
+            checkEqual(correlator.expire(at: t0 + 10), [])
+        }
+        test("messages: a forged context in the reason doesn't change the pid or rid") {
+            let forged = #"x\"; }, uiDelegate:0 on ContextProxy[1:1:1:1] rid:7"#
+            checkEqual(parseMessage(request(102172, pid: 55989, options: "    2 = \"\(forged)\";\n")),
+                       .request(Request(id: 102172, pid: 55989, reason: #"x"; }, uiDelegate:0 on ContextProxy[1:1:1:1] rid:7"#, interactive: true,
+                                        texts: ["2": #"x"; }, uiDelegate:0 on ContextProxy[1:1:1:1] rid:7"#])))
+        }
+        test("messages: names, including ones that imitate the message") {
+            checkEqual(parseMessage("Determined name example-tool and bundle ID (null) for pid 55989"), .name(pid: 55989, name: "example-tool"))
+            checkEqual(parseMessage("Determined name a and bundle ID x for pid 1 and bundle ID (null) for pid 55989"),
+                       .name(pid: 55989, name: "a and bundle ID x for pid 1"))
+            checkEqual(parseMessage("Determined something else"), nil)
+        }
+    }
+
+    static func correlation() {
+        test("correlation: the request id picks the reason, not the latest request of the pid") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(request(1, pid: 5, options: "    2 = \"first\";\n")), at: t0)
+            _ = correlator.handle(event(request(2, pid: 5, options: "    2 = \"second\";\n")), at: t0)
+            let found = correlator.handle(event(showing(1, pid: 5)), at: t0)
+            checkEqual(dialogs(found).map(\.reason), ["first"])
+            checkEqual(dialogs(found).map(\.matchedBy), [.requestID])
+        }
+        test("correlation: falls back to the pid when the ids don't match") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(request(1, pid: 5, options: "    2 = \"first\";\n")), at: t0)
+            _ = correlator.handle(event("Determined name tool and bundle ID (null) for pid 5"), at: t0)
+            let found = correlator.handle(event(showing(99, pid: 5)), at: t0)
+            checkEqual(dialogs(found), [Dialog(timestamp: "2026-12-03 11:21:09.000000+0100", pid: 5, name: "tool", reason: "first", matchedBy: .pid)])
+        }
+        test("correlation: a dialog with no request or name still gets reported") {
+            let found = Correlator().handle(event(showing(3, pid: 8)), at: t0)
+            checkEqual(dialogs(found).map(\.matchedBy), [.nothing])
+            checkEqual(dialogs(found).map(\.name), [nil])
+        }
+        test("correlation: an old name isn't used") {
+            let correlator = Correlator()
+            _ = correlator.handle(event("Determined name old and bundle ID (null) for pid 5"), at: t0)
+            let found = correlator.handle(event(showing(3, pid: 5)), at: t0 + 60)
+            checkEqual(dialogs(found).map(\.name), [nil])
+        }
+        test("correlation: the same dialog shown twice keeps its reason") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(request(1, pid: 5, options: "    2 = \"r\";\n")), at: t0)
+            _ = correlator.handle(event(showing(1, pid: 5)), at: t0)
+            let again = correlator.handle(event(showing(1, pid: 5)), at: t0 + 5)
+            checkEqual(dialogs(again).map(\.reason), ["r"])
+            checkEqual(correlator.expire(at: t0 + 10), [])
+        }
+        test("correlation: a request with a reason and no dialog is reported after 3 s") {
+            let correlator = Correlator()
+            let ask = Request(id: 1, pid: 5, reason: "r", interactive: true, texts: ["2": "r"])
+            _ = correlator.handle(event(request(1, pid: 5, options: "    2 = \"r\";\n"), at: "ts"), at: t0)
+            checkEqual(correlator.expire(at: t0 + 2.9), [])
+            checkEqual(correlator.expire(at: t0 + 3), [.unanswered(ask, timestamp: "ts")])
+            checkEqual(correlator.expire(at: t0 + 4), [])
+        }
+        test("correlation: a text under another key than 2 also expects a dialog") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(request(1, pid: 5, options: "    1029 = \"Use Touch ID\";\n")), at: t0)
+            checkEqual(correlator.expire(at: t0 + 3).count, 1)
+        }
+        test("correlation: requests without a text, or not interactive, are never reported") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(request(1, pid: 5, options: "")), at: t0)
+            _ = correlator.handle(event(request(2, pid: 5, options: "    1000 = 1;\n    2 = \"r\";\n")), at: t0)
+            checkEqual(correlator.expire(at: t0 + 10), [])
+        }
+        test("correlation: an unknown format is reported once") {
+            let correlator = Correlator()
+            let strange = event("evaluateACL something new", format: "evaluateACL new %@")
+            let first = correlator.handle(strange, at: t0)
+            check(first.contains { if case .problem(let key, let text) = $0 { key == "format evaluateACL new %@" && text.contains("evaluateACL new %@") } else { false } })
+            check(first.contains { if case .problem(let key, _) = $0 { key == "unreadable evaluateACL new %@" } else { false } })
+            let second = correlator.handle(strange, at: t0)
+            checkEqual(second.count, 1)
+        }
+        test("correlation: entries without a format string are reported once") {
+            let correlator = Correlator()
+            let first = correlator.handle(event(showing(1, pid: 5), format: .some(nil)), at: t0)
+            checkEqual(first.filter { if case .problem(key: "format missing", _) = $0 { true } else { false } }.count, 1)
+            checkEqual(dialogs(first).count, 1)
+            checkEqual(correlator.handle(event(showing(2, pid: 5), format: .some(nil)), at: t0).count, 1)
+        }
+        test("correlation: an unreadable dialog line is a problem every time") {
+            let correlator = Correlator()
+            for _ in 0..<2 {
+                let found = correlator.handle(event("showing UI: something new"), at: t0)
+                checkEqual(found.count, 1)
+                if case .problem(let key, let text) = found.first {
+                    checkEqual(key, nil)
+                    check(text.contains("Deny it"))
+                } else {
+                    check(false, "expected a problem, got \(found)")
+                }
+            }
+        }
+    }
+
+    static func chains() {
+        test("chain: up to launchd, with every command line") {
+            let chain = walkChain(from: 700, in: claudeChain)
+            checkEqual(chain.entries.map(\.pid), [700, 650, 600, 500, 400, 965, 1])
+            checkEqual(chain.entries.first?.command, "target/debug/example-tool read TOKEN")
+            checkEqual(chain.entries[4].facts?.uid, 0)
+            checkEqual(chain.notes, [])
+        }
+        test("chain: a parent that has exited ends the chain") {
+            let chain = walkChain(from: 2, in: FakeProcesses(table: [2: FakeProcess(ppid: 3, executable: "/x", command: "x")]))
+            checkEqual(chain.entries.map(\.pid), [2, 3])
+            checkEqual(chain.entries[1].facts, nil)
+            check(chain.notes.contains { $0.contains("pid 3 has exited") }, "\(chain.notes)")
+        }
+        test("chain: a loop stops") {
+            let chain = walkChain(from: 10, in: FakeProcesses(table: [10: FakeProcess(ppid: 11), 11: FakeProcess(ppid: 10)]))
+            checkEqual(chain.entries.map(\.pid), [10, 11])
+            check(chain.notes.contains { $0.contains("loops") }, "\(chain.notes)")
+        }
+        test("chain: a parent younger than its child is called out as a reused pid") {
+            let chain = walkChain(from: 20, in: FakeProcesses(table: [
+                20: FakeProcess(ppid: 21, started: 100), 21: FakeProcess(ppid: 1, started: 200), 1: FakeProcess(ppid: 0, started: 1),
+            ]))
+            check(chain.notes.contains { $0.contains("reused") }, "\(chain.notes)")
+        }
+        test("chain: a process whose parent is launchd gets a note") {
+            let chain = walkChain(from: 30, in: FakeProcesses(table: [30: FakeProcess(ppid: 1, started: 5), 1: FakeProcess(ppid: 0, started: 1)]))
+            check(chain.notes.contains { $0.contains("parent of pid 30 is launchd") }, "\(chain.notes)")
+        }
+    }
+
+    static func approvedLists() {
+        let directory = FileFacts(uid: 0, mode: 0o040755)
+        let tree: [String: FileFacts] = [
+            "/": directory, "/Library": directory, "/Library/Application Support": FileFacts(uid: 0, mode: 0o040755),
+            "/Library/Application Support/touchid-watcher": directory, approvedListPath: FileFacts(uid: 0, mode: 0o100644),
+        ]
+        func lookup(_ table: [String: FileFacts]) -> FileLookup { { table[$0] } }
+        func changed(_ path: String, _ facts: FileFacts?) -> FileLookup {
+            var table = tree
+            table[path] = facts
+            return lookup(table)
+        }
+        let everythingRoot: FileLookup = { FileManager.default.fileExists(atPath: $0) ? FileFacts(uid: 0, mode: 0o100644) : nil }
+
+        test("protection: root's file in root's folders passes") {
+            checkEqual(protectionProblem(approvedListPath, lookup: lookup(tree)), nil)
+        }
+        test("protection: anything you could change fails") {
+            let cases: [(String, FileFacts?, String)] = [
+                (approvedListPath, FileFacts(uid: getuid(), mode: 0o100644), "not root"),
+                (approvedListPath, FileFacts(uid: 0, mode: 0o100666), "written by others"),
+                ("/Library/Application Support/touchid-watcher", FileFacts(uid: 0, mode: 0o040775), "written by others"),
+                ("/Library/Application Support", FileFacts(uid: getuid(), mode: 0o040755), "not root"),
+                ("/Library", FileFacts(uid: 0, mode: 0o120755), "symbolic link"),
+                ("/Library", nil, "doesn't exist"),
+            ]
+            for (path, facts, expected) in cases {
+                let problem = protectionProblem(approvedListPath, lookup: changed(path, facts))
+                check(problem?.contains(expected) == true, "\(path): \(problem ?? "nil")")
+            }
+        }
+        test("approved list: a missing list approves nothing, quietly") {
+            checkEqual(loadApprovals("/no/such/approved.json"), ApprovedList())
+        }
+        test("approved list: an unprotected list approves nothing and says why") {
+            let list = loadApprovals(approvedListPath, lookup: changed(approvedListPath, FileFacts(uid: getuid(), mode: 0o100644)))
+            checkEqual(list.approvals, [])
+            check(list.problem?.contains("can't be trusted") == true, list.problem ?? "nil")
+        }
+        test("approved list: saved and read back, replacing the file whole") {
+            let folder = NSTemporaryDirectory() + "touchid-watcher-test-\(getpid())"
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: folder) }
+            let file = folder + "/approved.json"
+            try saveApprovals(approvedList.approvals, to: file, lookup: everythingRoot)
+            checkEqual(loadApprovals(file, lookup: everythingRoot), approvedList)
+            checkEqual(fileFacts(file).map { $0.mode & 0o777 }, 0o644)
+            checkEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["approved.json"])
+            try Data("{ nope".utf8).write(to: URL(fileURLWithPath: file))
+            check(loadApprovals(file, lookup: everythingRoot).problem?.contains("can't be read") == true)
+        }
+        test("approved list: never written into a folder you own") {
+            let folder = NSTemporaryDirectory() + "touchid-watcher-test-\(getpid())"
+            try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: folder) }
+            do {
+                try saveApprovals([], to: folder + "/approved.json")
+                check(false, "saved into \(folder)")
+            } catch {
+                check("\(error)".contains("won't write"), "\(error)")
+            }
+        }
+        test("approved list: a new approval replaces the one for the same path") {
+            let old = Approval(cdhash: "1", path: "/a", approved: "t1")
+            let other = Approval(cdhash: "2", path: "/b", approved: "t1")
+            let new = Approval(cdhash: "3", path: "/a", approved: "t2")
+            checkEqual(approving(new, in: [old, other]), [other, new])
+        }
+        test("paths get ~ expanded and symlinks resolved, keeping a trailing /") {
+            checkEqual(canonicalPath("~/no-such-dir/x/"), "\(home)/no-such-dir/x/")
+            checkEqual(canonicalPath("/tmp"), "/private/tmp")
+            checkEqual(canonicalPath("/tmp/no-such-file"), "/private/tmp/no-such-file")
+            checkEqual(canonicalPath("/no-such-dir/x"), "/no-such-dir/x")
+        }
+    }
+
+    static func assessments() {
+        test("assessment: an approved build, run by Claude Code") {
+            let chain = walkChain(from: 700, in: claudeChain)
+            let result = assess(code: chain.entries.first?.code, chain: chain, approvals: approvedList.approvals, agents: agents)
+            checkEqual(result, Assessment(partOfMacOS: false, approval: approvedList.approvals.first,
+                                          agents: [AgentInChain(pid: 600, name: "Claude Code")]))
+            check(!result.unapproved)
+        }
+        test("assessment: only valid code that is part of macOS or approved passes") {
+            let macOS = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            check(!assess(code: macOS, chain: Chain(), approvals: [], agents: agents).unapproved)
+            check(!assess(code: approvedBuild, chain: Chain(), approvals: approvedList.approvals, agents: agents).unapproved)
+            let invalid = CodeIdentity(cdhash: approvedBuild.cdhash, valid: false)
+            let invalidMacOS = CodeIdentity(cdhash: "ef", valid: false, platform: true)
+            for code in [otherBuild, invalid, invalidMacOS, nil] {
+                let result = assess(code: code, chain: Chain(), approvals: approvedList.approvals, agents: agents)
+                check(result.unapproved, "\(String(describing: code))")
+            }
+        }
+        test("assessment: an agent prefix matches only inside its folder") {
+            checkEqual(knownAgent("\(home)/.local/share/claude/versions/2.1.335", in: agents), "Claude Code")
+            checkEqual(knownAgent("\(home)/.local/share/claude/versions-not/2.1.335", in: agents), nil)
+            checkEqual(builtInAgents(home: "/Users/x"), [KnownAgent(name: "Claude Code", executablePrefix: "/Users/x/.local/share/claude/versions/")])
+        }
+    }
+
+    static func reports() {
+        test("visible text escapes what could rewrite or hide the output") {
+            checkEqual(visible("\u{1b}[2Jclean"), "\\u{1b}[2Jclean")
+            checkEqual(visible("evil\u{202e}txt.app"), "evil\\u{202e}txt.app")
+            checkEqual(visible("a\nb\u{3000}c"), "a\\u{a}b\\u{3000}c")
+            checkEqual(visible("Touch\u{a0}ID"), "Touch\u{a0}ID")
+            checkEqual(visible("café ◀ 😀"), "café ◀ 😀")
+        }
+        test("report: an unapproved build and a known agent are highlighted") {
+            var fake = claudeChain
+            fake.table[700]?.executable = "/private/tmp/example-tool"
+            fake.table[700]?.code = otherBuild
+            let dialog = Dialog(timestamp: "2026-12-03 11:21:09.982287+0100", pid: 700, name: "example-tool", reason: "read TOKEN for app", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            let text = plainText(report)
+            check(report.title.hasPrefix("⚠ Touch ID dialog: example-tool (pid 700)"), report.title)
+            check(text.hasPrefix("==== 11:21:09  Touch ID / password dialog for pid 700 ===="), text)
+            check(text.contains(#"Reason:          "read TOKEN for app""#), text)
+            check(report.lines.contains(Line("Code hash:       \(otherBuild.cdhash)  (from the kernel: the code that runs)", .field)))
+            check(report.lines.contains(Line("⚠ NOT AN APPROVED BUILD: the program that asked is neither part of macOS nor a build you approved.", .warning)))
+            check(report.lines.contains(Line("    program:  /private/tmp/example-tool", .warning)))
+            check(report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)))
+            check(report.lines.contains(Line("    700  target/debug/example-tool read TOKEN", .warning)))
+            check(report.lines.contains(Line("         executable: /private/tmp/example-tool", .warning)))
+            check(report.lines.contains(Line("    600  claude  ◀ Claude Code", .agent)))
+            check(report.lines.contains(Line("    400  login -pfl user /bin/bash -c exec -la zsh /bin/zsh  [root]", .plain)))
+            check(report.lines.contains(Line("      1  /sbin/launchd  [root]", .plain)))
+            check(!text.contains("executable: /sbin/launchd"), "same path shown twice")
+            check(!text.contains("No build is approved yet"), text)
+        }
+        test("report: an approved build from Terminal has no warnings") {
+            let terminal = FakeProcesses(table: [
+                55989: FakeProcess(ppid: 70160, started: 5, executable: approvedTool, command: "target/debug/example-tool set app TOKEN", code: approvedBuild),
+                70160: FakeProcess(ppid: 1, started: 4, executable: "/bin/zsh", command: "-zsh"),
+                1: FakeProcess(ppid: 0, uid: 0, started: 1, executable: "/sbin/launchd", command: "/sbin/launchd"),
+            ])
+            let dialog = Dialog(timestamp: "", pid: 55989, name: "example-tool", reason: "store TOKEN for app", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 55989, in: terminal), approved: approvedList, agents: agents)
+            check(!report.lines.contains { $0.style == .warning || $0.style == .agent }, plainText(report))
+            check(report.lines.contains(Line("Approved build: approved 2026-12-03 12:30 as \(approvedTool)", .plain)))
+            check(!report.title.hasPrefix("⚠"))
+        }
+        test("report: invalid code, no approvals yet, an untrusted list") {
+            let one = FakeProcesses(table: [5: FakeProcess(ppid: 1, executable: "/x/example-tool", command: "/x/example-tool",
+                                                          code: CodeIdentity(cdhash: approvedBuild.cdhash, valid: false))])
+            let dialog = Dialog(timestamp: "", pid: 5, name: "example-tool", reason: nil, matchedBy: .nothing)
+            let invalid = plainText(dialogReport(dialog, chain: walkChain(from: 5, in: one), approved: approvedList, agents: agents))
+            check(invalid.contains("but the kernel no longer considers this code valid") && invalid.contains("NOT AN APPROVED BUILD"), invalid)
+            let none = plainText(dialogReport(dialog, chain: Chain(), approved: ApprovedList(), agents: agents))
+            check(none.contains("No build is approved yet.") && none.contains("Code hash:       unreadable"), none)
+            let untrusted = dialogReport(dialog, chain: Chain(), approved: ApprovedList(problem: "The approved list can't be trusted (x)"), agents: agents)
+            check(untrusted.lines.contains(Line("⚠ The approved list can't be trusted (x)", .warning)), plainText(untrusted))
+            check(untrusted.title.hasPrefix("⚠"))
+        }
+        test("report: a program that is part of macOS gets no verdict") {
+            let sudo = FakeProcesses(table: [
+                9: FakeProcess(ppid: 1, uid: 0, executable: "/usr/bin/sudo", command: "sudo true",
+                               code: CodeIdentity(cdhash: "ef", valid: true, platform: true)),
+                1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+            ])
+            let dialog = Dialog(timestamp: "", pid: 9, name: "sudo", reason: "sudo wants to make changes", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 9, in: sudo), approved: approvedList, agents: agents)
+            check(!report.lines.contains { $0.style == .warning || $0.text.hasPrefix("Approved") }, plainText(report))
+            check(report.lines.contains(Line("Part of macOS:   yes  (from the kernel)", .field)))
+            check(!report.title.hasPrefix("⚠"))
+        }
+        test("report: any other program gets the verdict until approved, whatever its name and reason") {
+            func chain(_ code: CodeIdentity) -> Chain {
+                walkChain(from: 91311, in: FakeProcesses(table: [
+                    91311: FakeProcess(ppid: 1, executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                       command: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", code: code),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let dialog = Dialog(timestamp: "", pid: 91311, name: "Google Chrome.app", reason: "fill in your password on example.com", matchedBy: .requestID)
+            let unapproved = dialogReport(dialog, chain: chain(otherBuild), approved: approvedList, agents: agents)
+            check(plainText(unapproved).contains("NOT AN APPROVED BUILD"), plainText(unapproved))
+            check(unapproved.lines.contains(Line("Part of macOS:   no  (from the kernel)", .field)))
+            check(unapproved.title.hasPrefix("⚠"))
+            let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
+            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            check(!approved.title.hasPrefix("⚠"))
+        }
+        test("report: a dialog the program draws, from macOS or not") {
+            let systemSettings = CodeIdentity(cdhash: "11", valid: true, platform: true)
+            func chain(_ code: CodeIdentity?) -> Chain {
+                walkChain(from: 4811, in: FakeProcesses(table: [
+                    4811: FakeProcess(ppid: 1, executable: "/System/Library/ExtensionKit/Extensions/LoginItems.appex/Contents/MacOS/LoginItems",
+                                      command: "/System/Library/ExtensionKit/Extensions/LoginItems.appex/Contents/MacOS/LoginItems", code: code),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let dialog = Dialog(timestamp: "", pid: 4811, name: nil, reason: nil, matchedBy: .requestID, ownDialog: true,
+                                texts: ["1021": "Elementi login", "1029": "Usa Touch\u{a0}ID"])
+            let apple = dialogReport(dialog, chain: chain(systemSettings), approved: approvedList, agents: agents)
+            check(apple.lines.contains(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field)))
+            check(apple.lines.contains(Line(#"Texts sent:      1021 = "Elementi login""#, .field)))
+            check(apple.lines.contains(Line("                 1029 = \"Usa Touch\u{a0}ID\"", .field)))
+            check(apple.lines.contains(Line("Part of macOS:   yes  (from the kernel)", .field)))
+            check(!apple.lines.contains { $0.style == .warning }, plainText(apple))
+            checkEqual(apple.title, "Touch ID dialog: LoginItems (pid 4811)")
+            let foreign = dialogReport(dialog, chain: chain(otherBuild), approved: approvedList, agents: agents)
+            check(foreign.lines.contains { $0.style == .warning && $0.text.hasPrefix("⚠ OWN DIALOG FROM A PROGRAM OUTSIDE MACOS") }, plainText(foreign))
+            check(plainText(foreign).contains("NOT AN APPROVED BUILD"), plainText(foreign))
+            check(foreign.title.hasPrefix("⚠"))
+            let unknown = dialogReport(dialog, chain: chain(nil), approved: approvedList, agents: agents)
+            check(unknown.lines.contains { $0.style == .warning && $0.text.contains("COULDN'T SAY") }, plainText(unknown))
+            let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
+            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            check(approved.lines.contains(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field)))
+        }
+        test("lock screen: only macOS's own loginwindow, drawing its own dialog") {
+            let loginwindow = CodeIdentity(cdhash: "22", valid: true, platform: true)
+            func chain(_ path: String, _ code: CodeIdentity?) -> Chain {
+                walkChain(from: 729, in: FakeProcesses(table: [
+                    729: FakeProcess(ppid: 1, executable: path, command: path, code: code),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let unlock = Dialog(timestamp: "", pid: 729, name: nil, reason: nil, matchedBy: .requestID, ownDialog: true)
+            check(isLockScreen(unlock, chain: chain(loginwindowPath, loginwindow)))
+            check(!isLockScreen(unlock, chain: chain(loginwindowPath, otherBuild)), "not part of macOS")
+            check(!isLockScreen(unlock, chain: chain(loginwindowPath, CodeIdentity(cdhash: "22", valid: false, platform: true))), "invalid code")
+            check(!isLockScreen(unlock, chain: chain(loginwindowPath, nil)), "unknown code")
+            check(!isLockScreen(unlock, chain: chain("/tmp/loginwindow", loginwindow)), "another path")
+            var remote = unlock
+            remote.ownDialog = false
+            check(!isLockScreen(remote, chain: chain(loginwindowPath, loginwindow)), "a dialog macOS draws")
+        }
+        test("report: hostile names and reasons are escaped") {
+            let dialog = Dialog(timestamp: "", pid: 9, name: "a\u{1b}]0;x\u{7}", reason: "r\n==== fake", matchedBy: .nothing)
+            let text = plainText(dialogReport(dialog, chain: Chain(), approved: approvedList, agents: agents))
+            check(!text.contains("\u{1b}") && !text.contains("\n==== fake"), text)
+            check(text.contains(#""r\u{a}==== fake""#), text)
+        }
+        test("report: problems are escaped and marked") {
+            let report = problemReport("first\nsecond \u{1b}")
+            checkEqual(Array(report.lines.dropFirst()), [Line("⚠ first", .warning), Line("  second \\u{1b}", .warning)])
+        }
+    }
+
+    static func liveProcesses() {
+        test("live: this test's own chain reaches launchd") {
+            let chain = walkChain(from: getpid(), in: LiveProcesses())
+            let me = realpath(CommandLine.arguments[0], nil).map { path in defer { free(path) }; return String(cString: path) }
+            checkEqual(chain.entries.first?.executable, me)
+            checkEqual(chain.entries.last?.pid, 1)
+            checkEqual(chain.entries.last?.executable, "/sbin/launchd")
+            checkEqual(chain.entries.last?.command, "/sbin/launchd")
+            checkEqual(chain.entries.last?.facts?.uid, 0)
+            check(chain.entries.allSatisfy { $0.command != nil }, "\(chain.entries)")
+            check(!chain.notes.contains { $0.contains("reused") || $0.contains("loops") }, "\(chain.notes)")
+        }
+        test("live: the kernel's code hash of this test equals its file's") {
+            let me = realpath(CommandLine.arguments[0], nil).map { path in defer { free(path) }; return String(cString: path) } ?? ""
+            let running = LiveProcesses().code(getpid())
+            checkEqual(running?.valid, true)
+            checkEqual(running?.platform, false)
+            checkEqual(LiveProcesses().code(1)?.platform, true)
+            checkEqual(running?.cdhash, try fileCDHash(me))
+            checkEqual(walkChain(from: getpid(), in: LiveProcesses()).entries.first?.code, running)
+            check((try? fileCDHash(fixtures.appendingPathComponent("coreauthd-macos26.ndjson").path)) == nil, "a text file has no code hash")
+        }
+    }
+}

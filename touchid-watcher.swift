@@ -1,0 +1,1330 @@
+// touchid-watcher: each time macOS shows a Touch ID or password dialog, opens a window
+// showing which process asked for it and the chain of processes that started it, so you
+// can judge whether to approve. It only shows evidence: it never approves or denies.
+//
+// It reads coreauthd's log messages, which Apple doesn't document and may change in any
+// macOS update. When it meets one it doesn't understand, it says so in a window instead
+// of going quiet.
+//
+// What it trusts lives where a program running as you can't change it: the kernel's facts
+// about each process, and this binary and the list of approved builds, owned by root.
+
+import AppKit
+import Darwin
+import Foundation
+import Security
+
+/// Where `make install` puts this binary. Always run it with sudo by this full path: a
+/// bare `sudo touchid-watcher` may find a lookalike earlier in your PATH.
+let installedPath = "/usr/local/bin/touchid-watcher"
+
+// MARK: - coreauthd's log
+
+/// Selects coreauthd's messages about requests, dialog names and dialogs shown.
+let logPredicate = """
+    process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
+    eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR \
+    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name")
+    """
+
+/// The format strings of the messages the watcher understands, as macOS 26 logs them.
+/// Each log entry carries its format string, so a new one means macOS changed.
+let knownFormats: Set<String> = [
+    "evaluateACL:%x operation:%{public}@ options:%{public}@, uiDelegate:%d on %{public}@ rid:%u",
+    "evaluatePolicy:%d options:%{public}@, uiDelegate:%d on %{public}@ rid:%u",
+    "Determined name %{public}@ and bundle ID %{public}@ for pid %d",
+    "showing UI: %{public}@",
+]
+
+/// LocalAuthentication's option keys, as they appear in a request's options.
+enum OptionKey {
+    /// The reason text the dialog shows.
+    static let reason = "2"
+    /// Set to 1 for checks that must not show a dialog.
+    static let notInteractive = "1000"
+}
+
+/// One entry of `log stream --style ndjson`.
+struct LogEvent: Equatable {
+    var timestamp: String
+    var format: String?
+    var message: String
+}
+
+enum LogLine: Equatable {
+    case event(LogEvent)
+    /// The "Filtering the log data…" line `log stream` prints once it runs.
+    case banner
+    /// An empty line, or the summary that ends `log show`.
+    case nothing
+    case unreadable(kind: String, text: String)
+}
+
+func parseLogLine(_ line: String) -> LogLine {
+    let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { return .nothing }
+    if text.hasPrefix("Filtering the log data") { return .banner }
+    guard let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    else { return .unreadable(kind: "not JSON", text: text) }
+    guard let message = object["eventMessage"] as? String else {
+        if object["finished"] != nil { return .nothing }
+        return .unreadable(kind: object["eventType"] as? String ?? "no message", text: text)
+    }
+    return .event(LogEvent(
+        timestamp: object["timestamp"] as? String ?? "",
+        format: object["formatString"] as? String,
+        message: message))
+}
+
+private let logDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
+    return formatter
+}()
+
+/// The date of a log timestamp such as `2026-12-03 11:21:09.982431+0100`.
+func logDate(_ timestamp: String) -> Date? { logDateFormatter.date(from: timestamp) }
+
+// MARK: - Reading the messages
+
+/// A request coreauthd received (evaluateACL or evaluatePolicy).
+struct Request: Equatable {
+    var id: UInt64
+    /// The PID that owns the request's context: usually the caller, but it can be ctkd,
+    /// which performs Secure Enclave operations on a caller's behalf.
+    var pid: Int32
+    /// The reason text the dialog shows, chosen by the program that asked.
+    var reason: String?
+    var interactive: Bool
+    /// The program draws the dialog itself (`uiDelegate:1`): coreauthd only runs Touch ID
+    /// for it and never logs "showing UI". System Settings and the lock screen do this.
+    var drawsOwnDialog = false
+    /// Every text option the program sent, by option key: the reason under 2, and for
+    /// a dialog the program draws, its texts (System Settings uses 1021 and 1029).
+    var texts: [String: String] = [:]
+}
+
+enum Message: Equatable {
+    case request(Request)
+    /// The name the dialog shows for a process: its executable's file name.
+    case name(pid: Int32, name: String)
+    /// A dialog is on screen. Its ID starts with the id of the request it is for.
+    case showingUI(requestID: UInt64?, pid: Int32)
+}
+
+private func regex(_ pattern: String, _ options: NSRegularExpression.Options = []) -> NSRegularExpression {
+    try! NSRegularExpression(pattern: pattern, options: options)
+}
+
+/// The text of each capture group of the first match, or nil when there is no match.
+func firstMatch(_ regex: NSRegularExpression, in text: String) -> [String]? {
+    guard let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
+    else { return nil }
+    return (1..<match.numberOfRanges).map { index in
+        Range(match.range(at: index), in: text).map { String(text[$0]) } ?? ""
+    }
+}
+
+// Greedy and anchored at the end, so text the caller chose (the reason, inside the
+// options) cannot stand in for the real context and request id that end the message.
+private let requestPattern = regex(
+    #"^evaluate(?:ACL|Policy):\S* (?:operation:\S* )?options:(\{.*\}), uiDelegate:(\d+) on ContextProxy\[(\d+):[^\]]*\] rid:(\d+)$"#,
+    .dotMatchesLineSeparators)
+private let namePattern = regex(
+    #"^Determined name (.*) and bundle ID (.*) for pid (\d+)$"#, .dotMatchesLineSeparators)
+private let showingIDPattern = regex(#"^showing UI: <\w+ ID:(\d+)-"#)
+private let showingPIDPattern = regex(#"[<,\s]pid: (\d+)\s*[,>]"#)
+
+/// The message's meaning, or nil when the watcher can't read it.
+func parseMessage(_ text: String) -> Message? {
+    if text.hasPrefix("showing UI:") {
+        guard let pid = firstMatch(showingPIDPattern, in: text).flatMap({ Int32($0[0]) }) else { return nil }
+        let id = firstMatch(showingIDPattern, in: text).flatMap { UInt64($0[0]) }
+        return .showingUI(requestID: id, pid: pid)
+    }
+    if text.hasPrefix("Determined name ") {
+        guard let groups = firstMatch(namePattern, in: text), let pid = Int32(groups[2]) else { return nil }
+        return .name(pid: pid, name: groups[0])
+    }
+    guard let groups = firstMatch(requestPattern, in: text),
+          let options = parseOptions(groups[0]),
+          let uiDelegate = Int(groups[1]), let pid = Int32(groups[2]), let id = UInt64(groups[3])
+    else { return nil }
+    return .request(Request(
+        id: id, pid: pid, reason: options[OptionKey.reason],
+        interactive: options[OptionKey.notInteractive] != "1",
+        drawsOwnDialog: uiDelegate != 0,
+        texts: options.filter { key, value in
+            Int(value) == nil && !["{", "(", "<"].contains { value.hasPrefix($0) }
+        }))
+}
+
+/// Reads an options dictionary as NSDictionary prints it, keeping values as text:
+/// `{\n    1096 = 1;\n    2 = "store TOKEN for app";\n}`. Nil if it isn't one.
+func parseOptions(_ text: String) -> [String: String]? {
+    var scanner = PlistScanner(text)
+    return scanner.dictionary()
+}
+
+/// Reads the old-style property list text that NSDictionary's description produces.
+struct PlistScanner {
+    private let chars: [Unicode.Scalar]
+    private var index = 0
+
+    init(_ text: String) { chars = Array(text.unicodeScalars) }
+
+    mutating func dictionary() -> [String: String]? {
+        guard take("{") else { return nil }
+        var result: [String: String] = [:]
+        while true {
+            skipSpace()
+            if take("}") { return result }
+            guard let key = value() else { return nil }
+            skipSpace()
+            guard take("=") else { return nil }
+            skipSpace()
+            guard let value = value() else { return nil }
+            skipSpace()
+            guard take(";") else { return nil }
+            result[key] = value
+        }
+    }
+
+    /// A quoted string, a nested collection kept as raw text, or a bare word.
+    private mutating func value() -> String? {
+        guard index < chars.count else { return nil }
+        switch chars[index] {
+        case "\"": return quoted()
+        case "{", "(", "<": return nested()
+        default:
+            let start = index
+            while index < chars.count, !"=;".unicodeScalars.contains(chars[index]),
+                  !chars[index].properties.isWhitespace {
+                index += 1
+            }
+            return index > start ? text(chars[start..<index]) : nil
+        }
+    }
+
+    private mutating func quoted() -> String? {
+        index += 1
+        var units: [UInt16] = []
+        while index < chars.count {
+            let char = chars[index]
+            index += 1
+            if char == "\"" { return String(decoding: units, as: UTF16.self) }
+            guard char == "\\" else {
+                units.append(contentsOf: Character(char).utf16)
+                continue
+            }
+            guard index < chars.count else { return nil }
+            let escaped = chars[index]
+            index += 1
+            switch escaped {
+            case "n": units.append(10)
+            case "t": units.append(9)
+            case "r": units.append(13)
+            case "a": units.append(7)
+            case "b": units.append(8)
+            case "f": units.append(12)
+            case "v": units.append(11)
+            case "U", "u":
+                guard let unit = number(radix: 16, maxDigits: 4) else { return nil }
+                units.append(unit)
+            case "0"..."7":
+                index -= 1
+                guard let unit = number(radix: 8, maxDigits: 3) else { return nil }
+                units.append(unit)
+            default: units.append(contentsOf: Character(escaped).utf16)
+            }
+        }
+        return nil
+    }
+
+    private mutating func number(radix: UInt32, maxDigits: Int) -> UInt16? {
+        var value: UInt32 = 0
+        var digits = 0
+        while digits < maxDigits, index < chars.count,
+              let digit = Character(chars[index]).hexDigitValue, UInt32(digit) < radix {
+            value = value * radix + UInt32(digit)
+            index += 1
+            digits += 1
+        }
+        return digits > 0 ? UInt16(value & 0xFFFF) : nil
+    }
+
+    private mutating func nested() -> String? {
+        let start = index
+        var depth = 0
+        while index < chars.count {
+            let char = chars[index]
+            if char == "\"" {
+                guard quoted() != nil else { return nil }
+                continue
+            }
+            index += 1
+            if "{(<".unicodeScalars.contains(char) {
+                depth += 1
+            } else if "})>".unicodeScalars.contains(char) {
+                depth -= 1
+                if depth == 0 { return text(chars[start..<index]) }
+            }
+        }
+        return nil
+    }
+
+    private mutating func skipSpace() {
+        while index < chars.count, chars[index].properties.isWhitespace { index += 1 }
+    }
+
+    private mutating func take(_ char: Unicode.Scalar) -> Bool {
+        guard index < chars.count, chars[index] == char else { return false }
+        index += 1
+        return true
+    }
+
+    private func text(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars)
+        return String(view)
+    }
+}
+
+// MARK: - Tying messages to dialogs
+
+struct Dialog: Equatable {
+    var timestamp: String
+    var pid: Int32
+    var name: String?
+    var reason: String?
+    var matchedBy: ReasonMatch
+    /// The program draws this dialog itself, so it decides everything it shows.
+    var ownDialog = false
+    /// The texts the program sent with its request; see `Request.texts`.
+    var texts: [String: String] = [:]
+}
+
+/// How the dialog was tied to the request that carries its reason text.
+enum ReasonMatch: Equatable { case requestID, pid, nothing }
+
+enum Finding: Equatable {
+    case dialog(Dialog)
+    /// An interactive request with a reason or other text that no dialog followed.
+    case unanswered(Request, timestamp: String)
+    /// Something the watcher doesn't understand. Problems with the same key get a
+    /// window only once; a nil key gets one every time.
+    case problem(key: String?, text: String)
+}
+
+/// Follows coreauthd's messages and reports each dialog with its reason text and name.
+final class Correlator {
+    /// How long a request with a text may wait for its "showing UI" line.
+    static let dialogDeadline: TimeInterval = 3
+
+    private struct Pending {
+        var request: Request
+        var timestamp: String
+        var seen: Date
+        var shown = false
+    }
+
+    private var requests: [UInt64: Pending] = [:]
+    private var names: [Int32: (name: String, seen: Date)] = [:]
+    private var formatsReported: Set<String> = []
+
+    func handle(_ event: LogEvent, at now: Date) -> [Finding] {
+        var findings = expire(at: now)
+        if let problem = checkFormat(event.format) { findings.append(problem) }
+        guard let message = parseMessage(event.message) else {
+            if event.message.hasPrefix("showing UI:") {
+                findings.append(.problem(key: nil, text: """
+                    macOS showed a Touch ID or password dialog, but the watcher couldn't read which process asked for it. Deny it.
+                    \(event.message)
+                    """))
+            } else {
+                findings.append(.problem(
+                    key: "unreadable " + (event.format ?? String(event.message.prefix(24))),
+                    text: "The watcher couldn't read this coreauthd message, so it may miss reason texts or names:\n\(event.message)"))
+            }
+            return findings
+        }
+        switch message {
+        case .request(let request) where request.interactive && request.drawsOwnDialog:
+            // No "showing UI" line will follow: the request is the only sign of the dialog.
+            findings.append(.dialog(Dialog(
+                timestamp: event.timestamp, pid: request.pid, name: nil, reason: request.reason,
+                matchedBy: .requestID, ownDialog: true, texts: request.texts)))
+        case .request(let request):
+            if request.interactive {
+                requests[request.id] = Pending(request: request, timestamp: event.timestamp, seen: now)
+            }
+        case .name(let pid, let name):
+            names[pid] = (name, now)
+        case .showingUI(let id, let pid):
+            var dialog = Dialog(timestamp: event.timestamp, pid: pid, name: nil, reason: nil, matchedBy: .nothing)
+            if let name = names[pid], now.timeIntervalSince(name.seen) < 30 { dialog.name = name.name }
+            if let id, requests[id] != nil {
+                requests[id]!.shown = true
+                dialog.reason = requests[id]!.request.reason
+                dialog.matchedBy = .requestID
+            } else if let latest = requests.values.filter({ $0.request.pid == pid }).max(by: { $0.seen < $1.seen }) {
+                requests[latest.request.id]!.shown = true
+                dialog.reason = latest.request.reason
+                dialog.matchedBy = .pid
+            }
+            findings.append(.dialog(dialog))
+        }
+        return findings
+    }
+
+    /// Reports requests with a reason text whose dialog never came, and forgets old state.
+    func expire(at now: Date) -> [Finding] {
+        var findings: [Finding] = []
+        for (id, pending) in requests.sorted(by: { $0.key < $1.key }) {
+            let age = now.timeIntervalSince(pending.seen)
+            if !pending.shown, age >= Self.dialogDeadline {
+                requests[id] = nil
+                if !pending.request.texts.isEmpty {
+                    findings.append(.unanswered(pending.request, timestamp: pending.timestamp))
+                }
+            } else if age >= 120 {
+                requests[id] = nil
+            }
+        }
+        names = names.filter { now.timeIntervalSince($0.value.seen) < 120 }
+        return findings
+    }
+
+    private func checkFormat(_ format: String?) -> Finding? {
+        let key = format ?? ""
+        guard !knownFormats.contains(key), formatsReported.insert(key).inserted else { return nil }
+        guard let format else {
+            return .problem(key: "format missing", text: "Log entries no longer say which message format they use, so the watcher can't tell when macOS changes its messages.")
+        }
+        return .problem(key: "format " + format, text: "coreauthd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
+    }
+}
+
+/// The findings in recorded ndjson (as `log show --style ndjson` prints it), timed by
+/// the entries' own timestamps.
+func findings(inRecording text: String) -> [Finding] {
+    let correlator = Correlator()
+    var now = Date.distantPast
+    var result: [Finding] = []
+    for line in text.split(separator: "\n") {
+        switch parseLogLine(String(line)) {
+        case .event(let event):
+            now = logDate(event.timestamp) ?? now
+            result += correlator.handle(event, at: now)
+        case .unreadable(let kind, let text):
+            result.append(.problem(key: nil, text: "The log has a line the watcher can't read (\(kind)):\n\(text)"))
+        case .banner, .nothing:
+            break
+        }
+    }
+    return result + correlator.expire(at: now.addingTimeInterval(3600))
+}
+
+// MARK: - The process chain
+
+struct ProcessFacts: Equatable {
+    var ppid: Int32
+    var uid: uid_t
+    /// Seconds since 1970, from the kernel.
+    var started: Double
+}
+
+/// The code a process runs, as the kernel checks it.
+struct CodeIdentity: Equatable {
+    /// The hash of the code directory that the kernel checks the process's code pages
+    /// against. It stays that of the code that runs even if the file is replaced.
+    var cdhash: String
+    /// Whether the kernel still considers the running code valid.
+    var valid: Bool
+    /// The kernel's platform-binary flag: the code is part of macOS, signed by Apple.
+    var platform = false
+}
+
+protocol ProcessSource {
+    func facts(_ pid: Int32) -> ProcessFacts?
+    /// The executable's path as the kernel knows it, which the process can't rewrite.
+    func executable(_ pid: Int32) -> String?
+    /// The command lines, which each process can rewrite.
+    func commandLines(_ pids: [Int32]) -> [Int32: String]
+    func code(_ pid: Int32) -> CodeIdentity?
+}
+
+func hex(_ bytes: some Sequence<UInt8>) -> String {
+    bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+private typealias CsopsFunction = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
+/// The kernel's code-signing call for a process, from libSystem.
+private let csops: CsopsFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csops")
+    .map { unsafeBitCast($0, to: CsopsFunction.self) }
+private let csOpsStatus: UInt32 = 0
+private let csOpsCDHash: UInt32 = 5
+private let csValid: UInt32 = 0x1
+private let csPlatformBinary: UInt32 = 0x0400_0000
+
+struct LiveProcesses: ProcessSource {
+    func code(_ pid: Int32) -> CodeIdentity? {
+        guard let csops else { return nil }
+        var hash = [UInt8](repeating: 0, count: 20)
+        var status: UInt32 = 0
+        guard csops(pid, csOpsCDHash, &hash, hash.count) == 0,
+              csops(pid, csOpsStatus, &status, MemoryLayout<UInt32>.size) == 0
+        else { return nil }
+        return CodeIdentity(cdhash: hex(hash), valid: status & csValid != 0, platform: status & csPlatformBinary != 0)
+    }
+
+    func facts(_ pid: Int32) -> ProcessFacts? {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return ProcessFacts(
+            ppid: info.kp_eproc.e_ppid, uid: info.kp_eproc.e_ucred.cr_uid,
+            started: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
+    }
+
+    func executable(_ pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    func commandLines(_ pids: [Int32]) -> [Int32: String] {
+        // ps is setuid root, so it can read the arguments of root's processes (login,
+        // launchd), which sysctl(KERN_PROCARGS2) refuses to a normal user.
+        guard !pids.isEmpty else { return [:] }
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-ww", "-o", "pid=,command=", "-p", pids.map(String.init).joined(separator: ",")]
+        let output = Pipe()
+        ps.standardOutput = output
+        ps.standardError = FileHandle.nullDevice
+        ps.standardInput = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return [:] }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        var result: [Int32: String] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let row = line.drop { $0 == " " }
+            guard let space = row.firstIndex(of: " "), let pid = Int32(row[..<space]) else { continue }
+            result[pid] = String(row[row.index(after: space)...])
+        }
+        return result
+    }
+}
+
+struct ChainEntry: Equatable {
+    var pid: Int32
+    var facts: ProcessFacts?
+    var executable: String?
+    var command: String?
+    /// Read for the first process only: the one that asked.
+    var code: CodeIdentity?
+}
+
+struct Chain: Equatable {
+    var entries: [ChainEntry] = []
+    var notes: [String] = []
+}
+
+/// The process, its parent, and so on up to launchd (PID 1).
+func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> Chain {
+    var chain = Chain()
+    var pid = start
+    var seen: Set<Int32> = []
+    while true {
+        guard !seen.contains(pid), chain.entries.count < limit else {
+            chain.notes.append("The chain loops or is too long, so it stops at pid \(pid).")
+            break
+        }
+        seen.insert(pid)
+        let facts = source.facts(pid)
+        if let child = chain.entries.last, let childStarted = child.facts?.started,
+           let started = facts?.started, started > childStarted {
+            chain.notes.append("pid \(pid) started after its child \(child.pid), so the pid was probably reused: from pid \(pid) up, these are not the real ancestors.")
+        }
+        chain.entries.append(ChainEntry(
+            pid: pid, facts: facts, executable: source.executable(pid),
+            code: chain.entries.isEmpty ? source.code(pid) : nil))
+        guard let facts else {
+            chain.notes.append("pid \(pid) has exited, so the chain stops there.")
+            break
+        }
+        if pid <= 1 { break }
+        pid = facts.ppid
+    }
+    let commands = source.commandLines(chain.entries.map(\.pid))
+    for index in chain.entries.indices {
+        chain.entries[index].command = commands[chain.entries[index].pid]
+    }
+    if start != 1, chain.entries.count == 2, chain.entries[1].pid == 1 {
+        chain.notes.append("The parent of pid \(start) is launchd: whoever started it has exited or detached it, or launchd started it itself. The chain can't show who.")
+    }
+    return chain
+}
+
+// MARK: - Approved builds
+
+/// The builds of programs outside macOS that you approved, by code hash: their dialogs get
+/// no red warning. Root owns it and the folders above it, so a program running as you
+/// can't add its own build.
+let approvedListPath = "/Library/Application Support/touchid-watcher/approved.json"
+
+struct Approval: Codable, Equatable {
+    var cdhash: String
+    /// Where the file was when you approved it, to recognize it in the window.
+    var path: String
+    var approved: String
+}
+
+struct ApprovedList: Equatable {
+    var approvals: [Approval] = []
+    /// Why the list can't be used; then no build counts as approved.
+    var problem: String?
+}
+
+struct WatcherError: Error, CustomStringConvertible {
+    var description: String
+    init(_ description: String) { self.description = description }
+}
+
+struct FileFacts: Equatable {
+    var uid: uid_t
+    var mode: mode_t
+}
+
+typealias FileLookup = (String) -> FileFacts?
+
+/// The owner and mode of a path itself (a symbolic link is not followed).
+func fileFacts(_ path: String) -> FileFacts? {
+    var info = stat()
+    guard lstat(path, &info) == 0 else { return nil }
+    return FileFacts(uid: info.st_uid, mode: info.st_mode)
+}
+
+/// Why a program running as you could change the file, or nil when the file and every
+/// folder above it belong to root and nobody else may write them.
+func protectionProblem(_ path: String, lookup: FileLookup = fileFacts) -> String? {
+    var current = path
+    while true {
+        guard let facts = lookup(current) else { return "\(current) doesn't exist" }
+        if facts.mode & 0o170000 == 0o120000 { return "\(current) is a symbolic link" }
+        if facts.uid != 0 { return "\(current) belongs to \(userName(facts.uid)), not root" }
+        if facts.mode & 0o022 != 0 { return "\(current) can be written by others than root" }
+        if current == "/" { return nil }
+        current = (current as NSString).deletingLastPathComponent
+    }
+}
+
+/// The approved list, read again for each dialog. A missing list approves nothing.
+func loadApprovals(_ path: String = approvedListPath, lookup: FileLookup = fileFacts) -> ApprovedList {
+    guard lookup(path) != nil else { return ApprovedList() }
+    if let problem = protectionProblem(path, lookup: lookup) {
+        return ApprovedList(problem: "The approved list can't be trusted (\(problem)), so no build counts as approved.")
+    }
+    guard let data = FileManager.default.contents(atPath: path),
+          let approvals = try? JSONDecoder().decode([Approval].self, from: data)
+    else { return ApprovedList(problem: "The approved list at \(path) can't be read, so no build counts as approved.") }
+    return ApprovedList(approvals: approvals)
+}
+
+/// Writes the list as root: into a new file next to it, then renamed over it.
+func saveApprovals(_ approvals: [Approval], to path: String = approvedListPath, lookup: FileLookup = fileFacts) throws {
+    let directory = (path as NSString).deletingLastPathComponent
+    if lookup(directory) == nil {
+        try FileManager.default.createDirectory(
+            atPath: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+    }
+    if let problem = protectionProblem(directory, lookup: lookup) {
+        throw WatcherError("won't write the approved list: \(problem)")
+    }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    let temporary = directory + "/.approved.json.new"
+    guard FileManager.default.createFile(
+        atPath: temporary, contents: try encoder.encode(approvals), attributes: [.posixPermissions: 0o644])
+    else { throw WatcherError("can't write \(temporary)") }
+    guard rename(temporary, path) == 0 else {
+        throw WatcherError("can't replace \(path): \(String(cString: strerror(errno)))")
+    }
+}
+
+/// The list with this approval, replacing an earlier one for the same path.
+func approving(_ approval: Approval, in approvals: [Approval]) -> [Approval] {
+    approvals.filter { $0.path != approval.path } + [approval]
+}
+
+/// The code hash an executable file will run with, as the kernel will check it.
+func fileCDHash(_ path: String) throws -> String {
+    var code: SecStaticCode?
+    var status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code)
+    guard status == errSecSuccess, let code else { throw WatcherError("\(path) is not signed code (status \(status))") }
+    status = SecStaticCodeCheckValidity(code, [], nil)
+    guard status == errSecSuccess else {
+        throw WatcherError("the signature of \(path) doesn't match its contents (status \(status))")
+    }
+    var info: CFDictionary?
+    status = SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info)
+    guard status == errSecSuccess, let hash = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data
+    else { throw WatcherError("can't read the code hash of \(path) (status \(status))") }
+    return hex(hash)
+}
+
+/// The path with `~` expanded and symlinks resolved, even when its last parts don't
+/// exist yet (/tmp/x becomes /private/tmp/x). A trailing "/" is kept.
+func canonicalPath(_ path: String) -> String {
+    var head = NSString(string: path).expandingTildeInPath
+    var result = head
+    var missing: [String] = []
+    while !head.isEmpty {
+        if let resolved = realpath(head, nil) {
+            result = missing.reversed().reduce(String(cString: resolved)) { ($0 as NSString).appendingPathComponent($1) }
+            free(resolved)
+            break
+        }
+        let parent = (head as NSString).deletingLastPathComponent
+        if parent == head { break }
+        missing.append((head as NSString).lastPathComponent)
+        head = parent
+    }
+    if path.hasSuffix("/"), !result.hasSuffix("/") { result += "/" }
+    return result
+}
+
+// MARK: - Judging the evidence
+
+struct KnownAgent: Equatable {
+    var name: String
+    /// Everything under this folder; it ends with "/".
+    var executablePrefix: String
+}
+
+/// Built into this root-owned binary, not read from a file you can edit: a program
+/// running as you could otherwise drop itself from the list. To add one, change this
+/// and install again.
+func builtInAgents(home: String = NSHomeDirectory()) -> [KnownAgent] {
+    [KnownAgent(name: "Claude Code", executablePrefix: canonicalPath(home + "/.local/share/claude/versions/"))]
+}
+
+func knownAgent(_ executable: String, in agents: [KnownAgent]) -> String? {
+    agents.first { executable.hasPrefix($0.executablePrefix) }?.name
+}
+
+struct AgentInChain: Equatable {
+    var pid: Int32
+    var name: String
+}
+
+struct Assessment: Equatable {
+    /// The kernel says the program that asked is part of macOS, and its code is valid.
+    var partOfMacOS: Bool
+    /// The approval whose code hash the program that asked runs, if its code is still valid.
+    var approval: Approval?
+    var agents: [AgentInChain]
+    /// Neither part of macOS nor an approved build, or the kernel couldn't say which.
+    var unapproved: Bool { !partOfMacOS && approval == nil }
+}
+
+func agentsInChain(_ chain: Chain, _ agents: [KnownAgent]) -> [AgentInChain] {
+    chain.entries.compactMap { entry in
+        entry.executable.flatMap { knownAgent($0, in: agents) }.map { AgentInChain(pid: entry.pid, name: $0) }
+    }
+}
+
+/// `code` is the kernel's view of the program that asked; nil when it couldn't be read.
+func assess(code: CodeIdentity?, chain: Chain, approvals: [Approval], agents: [KnownAgent]) -> Assessment {
+    Assessment(
+        partOfMacOS: code.map { $0.platform && $0.valid } ?? false,
+        approval: code.flatMap { code in code.valid ? approvals.first { $0.cdhash == code.cdhash } : nil },
+        agents: agentsInChain(chain, agents))
+}
+
+// MARK: - Reports
+
+enum Style: Equatable { case title, plain, field, warning, agent, quiet }
+
+struct Line: Equatable {
+    var text: String
+    var style: Style
+    init(_ text: String, _ style: Style) {
+        self.text = text
+        self.style = style
+    }
+}
+
+struct Report: Equatable {
+    var title: String
+    var lines: [Line]
+}
+
+/// Text as the watcher shows it: characters that could hide, rewrite or reorder what
+/// you see (control characters, invisible formatting, unusual spaces) become \u{…}.
+/// Non-breaking spaces stay: Apple writes "Touch ID" with one.
+func visible(_ text: String) -> String {
+    var result = ""
+    for scalar in text.unicodeScalars {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .surrogate, .unassigned:
+            result += "\\u{" + String(scalar.value, radix: 16) + "}"
+        case .spaceSeparator where ![" ", "\u{a0}", "\u{202f}"].contains(scalar):
+            result += "\\u{" + String(scalar.value, radix: 16) + "}"
+        default:
+            result.unicodeScalars.append(scalar)
+        }
+    }
+    return result
+}
+
+func quoted(_ text: String?) -> String {
+    text.map { "\"" + visible($0) + "\"" } ?? "(not found in the log)"
+}
+
+func clockTime(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "HH:mm:ss"
+    return formatter.string(from: date)
+}
+
+/// The time of day of a log timestamp, or the current time if it has none.
+func clockTime(fromLog timestamp: String) -> String {
+    let chars = Array(timestamp)
+    return chars.count >= 19 ? String(chars[11..<19]) : clockTime(Date())
+}
+
+func userName(_ uid: uid_t) -> String {
+    guard let entry = getpwuid(uid) else { return "uid \(uid)" }
+    return String(cString: entry.pointee.pw_name)
+}
+
+func describe(_ code: CodeIdentity?) -> String {
+    guard let code else { return "unreadable" }
+    return code.valid ? code.cdhash : "\(code.cdhash), but the kernel no longer considers this code valid"
+}
+
+func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents: [KnownAgent]) -> Report {
+    let caller = chain.entries.first { $0.pid == dialog.pid }
+    let assessment = assess(code: caller?.code, chain: chain, approvals: approved.approvals, agents: agents)
+    var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  Touch ID / password dialog for pid \(dialog.pid)", .title)]
+    if dialog.ownDialog {
+        lines.append(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field))
+        lines += textLines(dialog.texts)
+    } else {
+        lines.append(Line("Name in dialog:  \(quoted(dialog.name))  (the executable's file name)", .field))
+        lines.append(Line("Reason:          \(quoted(dialog.reason))  (written by the program that asked)", .field))
+        if dialog.matchedBy == .pid {
+            lines.append(Line("                 (tied to this dialog by pid, not by request id)", .quiet))
+        }
+    }
+    lines.append(Line("Code hash:       \(describe(caller?.code))  (from the kernel: the code that runs)", .field))
+    lines.append(Line("Part of macOS:   \(caller?.code.map { $0.platform ? "yes" : "no" } ?? "unknown")  (from the kernel)", .field))
+    lines.append(Line("", .plain))
+    var verdict = false
+    if dialog.ownDialog, assessment.unapproved {
+        lines.append(Line(caller?.code == nil
+            ? "⚠ OWN DIALOG, AND THE KERNEL COULDN'T SAY WHETHER THE PROGRAM IS PART OF MACOS: whatever the dialog shows may be the program's own."
+            : "⚠ OWN DIALOG FROM A PROGRAM OUTSIDE MACOS: whatever this Touch ID dialog shows, the program wrote it.", .warning))
+        verdict = true
+    }
+    if let problem = approved.problem {
+        lines.append(Line("⚠ \(problem)", .warning))
+        verdict = true
+    }
+    if assessment.unapproved {
+        lines.append(Line("⚠ NOT AN APPROVED BUILD: the program that asked is neither part of macOS nor a build you approved.", .warning))
+        lines.append(Line("    program:  \(caller?.executable.map(visible) ?? "unknown, the process wasn't found")", .warning))
+        if approved.approvals.isEmpty, approved.problem == nil {
+            lines.append(Line("    No build is approved yet.", .warning))
+        }
+        lines.append(Line("    To approve a build you trust: sudo \(installedPath) approve PATH", .quiet))
+        verdict = true
+    } else if let approval = assessment.approval {
+        lines.append(Line("Approved build: approved \(visible(approval.approved)) as \(visible(approval.path))", .plain))
+        verdict = true
+    }
+    for agent in assessment.agents {
+        lines.append(Line("⚠ KNOWN AGENT IN CHAIN: \(visible(agent.name)), pid \(agent.pid)", .agent))
+    }
+    if verdict || !assessment.agents.isEmpty { lines.append(Line("", .plain)) }
+    lines.append(Line("Process chain (the program that asked first, then who started it):", .field))
+    lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents)
+    let alarm = assessment.unapproved || approved.problem != nil || !assessment.agents.isEmpty ? "⚠ " : ""
+    let name = dialog.name ?? caller?.executable.map { ($0 as NSString).lastPathComponent } ?? "?"
+    return Report(title: "\(alarm)Touch ID dialog: \(visible(name)) (pid \(dialog.pid))", lines: lines)
+}
+
+let loginwindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+
+/// The lock screen asking for Touch ID to unlock, as the kernel's facts show it: macOS's
+/// own loginwindow draws it. It is logged but gets no window, or every unlock would.
+func isLockScreen(_ dialog: Dialog, chain: Chain) -> Bool {
+    guard dialog.ownDialog, let caller = chain.entries.first, caller.pid == dialog.pid,
+          let code = caller.code
+    else { return false }
+    return caller.executable == loginwindowPath && code.platform && code.valid
+}
+
+/// The texts a program sent with its request, one per line, by option key.
+func textLines(_ texts: [String: String]) -> [Line] {
+    if texts.isEmpty { return [Line("Texts sent:      none", .field)] }
+    return texts.sorted { $0.key < $1.key }.enumerated().map { index, text in
+        Line((index == 0 ? "Texts sent:      " : "                 ") + "\(visible(text.key)) = \(quoted(text.value))", .field)
+    }
+}
+
+func unansweredReport(_ request: Request, timestamp: String, chain: Chain, agents: [KnownAgent]) -> Report {
+    var lines = [
+        Line("\(clockTime(fromLog: timestamp))  request with a text but no dialog, pid \(request.pid)", .title),
+        Line("⚠ coreauthd received a request with a text, but logged no dialog for it.", .warning),
+        Line("  If a Touch ID or password dialog is on screen now, the watcher no longer", .warning),
+        Line("  understands macOS's log: deny it. If none appeared, you can ignore this.", .warning),
+    ]
+    lines += textLines(request.texts)
+    lines.append(Line("", .plain))
+    lines.append(Line("Process chain (from the request's pid, which may be ctkd acting for the caller):", .field))
+    lines += chainLines(chain, flagged: nil, agents: agentsInChain(chain, agents))
+    return Report(title: "touchid-watcher: request without a dialog", lines: lines)
+}
+
+func problemReport(_ text: String, title: String = "touchid-watcher: warning") -> Report {
+    var lines = [Line("\(clockTime(Date()))  \(title)", .title)]
+    for (index, part) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        lines.append(Line((index == 0 ? "⚠ " : "  ") + visible(String(part)), .warning))
+    }
+    return Report(title: title, lines: lines)
+}
+
+/// Whether the command line starts with the executable's real path, so showing the
+/// path again would add nothing.
+func commandShowsExecutable(_ command: String?, _ executable: String?) -> Bool {
+    guard let command, let executable else { return false }
+    return command == executable || command.hasPrefix(executable + " ")
+}
+
+/// The chain, one process per line; `flagged` marks the process that asked in red.
+func chainLines(_ chain: Chain, flagged: Int32?, agents: [AgentInChain]) -> [Line] {
+    var lines: [Line] = []
+    for entry in chain.entries {
+        let agent = agents.first { $0.pid == entry.pid }
+        let style: Style = entry.pid == flagged ? .warning : agent != nil ? .agent : .plain
+        let pid = String(entry.pid)
+        var text = String(repeating: " ", count: max(0, 7 - pid.count)) + pid + "  "
+        text += entry.command.map(visible) ?? "(command line unreadable)"
+        if let uid = entry.facts?.uid, uid != getuid() { text += "  [\(visible(userName(uid)))]" }
+        if let agent { text += "  ◀ \(visible(agent.name))" }
+        lines.append(Line(text, style))
+        if !commandShowsExecutable(entry.command, entry.executable) {
+            let executable = entry.executable.map(visible) ?? (entry.facts == nil ? "unknown, it has exited" : "unreadable")
+            lines.append(Line("         executable: \(executable)", style == .plain ? .quiet : style))
+        }
+    }
+    for note in chain.notes { lines.append(Line("Note: \(note)", .quiet)) }
+    return lines
+}
+
+/// The report as text for the log file. Each report starts with a "==== " line.
+func plainText(_ report: Report) -> String {
+    report.lines.map { $0.style == .title ? "==== \($0.text) ====" : $0.text }.joined(separator: "\n")
+}
+
+// MARK: - Watching
+
+/// Runs `log stream`, follows its messages and reports each dialog. Everything but
+/// starting and stopping happens on its own queue.
+final class Watcher {
+    /// Shows a report: always in the log file, and in a window when the flag says so.
+    typealias Deliver = (_ report: Report, _ window: Bool) -> Void
+
+    private let queue = DispatchQueue(label: "touchid-watcher")
+    private let correlator = Correlator()
+    private let agents = builtInAgents()
+    private let deliver: Deliver
+    private let processes = LiveProcesses()
+    private var stream: Process?
+    private var buffer = Data()
+    private var stoppedAt: Date?
+    private var shownProblems: Set<String> = []
+    private var timer: DispatchSourceTimer?
+
+    init(deliver: @escaping Deliver) {
+        self.deliver = deliver
+    }
+
+    func start() {
+        queue.async { self.launch() }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [unowned self] in self.correlator.expire(at: Date()).forEach(self.report) }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func stop() {
+        queue.sync {
+            stream?.terminationHandler = nil
+            stream?.terminate()
+        }
+    }
+
+    private func launch() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        process.arguments = ["stream", "--style", "ndjson", "--predicate", logPredicate]
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        process.standardInput = FileHandle.nullDevice
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            self?.queue.async { self?.receive(data) }
+        }
+        process.terminationHandler = { [weak self] process in
+            let detail = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            self?.queue.async { self?.streamStopped("exit status \(process.terminationStatus)", detail) }
+        }
+        do {
+            try process.run()
+            stream = process
+        } catch {
+            streamStopped("/usr/bin/log could not start", "\(error)")
+        }
+    }
+
+    private func receive(_ data: Data) {
+        buffer.append(data)
+        while let end = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+            let line = String(decoding: buffer[buffer.startIndex..<end], as: UTF8.self)
+            buffer = Data(buffer[(end + 1)...])
+            handle(line)
+        }
+    }
+
+    private func handle(_ line: String) {
+        switch parseLogLine(line) {
+        case .banner:
+            if let stoppedAt {
+                self.stoppedAt = nil
+                let text = "Watching again. Dialogs shown between \(clockTime(stoppedAt)) and \(clockTime(Date())) were not seen."
+                deliver(problemReport(text, title: "touchid-watcher: watching again"), true)
+            } else {
+                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID and password dialogs, pid \(getpid())", .title)]), false)
+            }
+        case .nothing:
+            break
+        case .unreadable(let kind, let text):
+            report(.problem(key: "line " + kind, text: "log stream printed something the watcher can't read (\(kind)):\n\(text.prefix(1000))"))
+        case .event(let event):
+            correlator.handle(event, at: Date()).forEach(report)
+        }
+    }
+
+    private func report(_ finding: Finding) {
+        switch finding {
+        case .dialog(let dialog):
+            // First, while the program that asked still waits for the dialog.
+            let chain = walkChain(from: dialog.pid, in: processes)
+            deliver(dialogReport(dialog, chain: chain, approved: loadApprovals(), agents: agents),
+                    !isLockScreen(dialog, chain: chain))
+        case .unanswered(let request, let timestamp):
+            let chain = walkChain(from: request.pid, in: processes)
+            deliver(unansweredReport(request, timestamp: timestamp, chain: chain, agents: agents), true)
+        case .problem(let key, let text):
+            deliver(problemReport(text), key.map { shownProblems.insert($0).inserted } ?? true)
+        }
+    }
+
+    private func streamStopped(_ why: String, _ detail: String) {
+        stream = nil
+        buffer = Data()
+        if stoppedAt == nil {
+            stoppedAt = Date()
+            let detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            deliver(problemReport("""
+                NOT WATCHING: log stream stopped (\(why)).
+                Until a window says the watcher is watching again, no dialog gets a chain: deny every dialog.
+                It retries every 10 seconds.\(detail.isEmpty ? "" : "\n" + detail)
+                """), true)
+        }
+        queue.asyncAfter(deadline: .now() + 10) { [weak self] in self?.launch() }
+    }
+}
+
+// MARK: - Windows
+
+final class ReportPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { close() }
+}
+
+/// One window per report, at the top right of the screen with the mouse, away from the
+/// dialog in the middle. The windows never take focus from the dialog.
+final class Windows: NSObject, NSWindowDelegate {
+    private static let width: CGFloat = 800
+    private static let maxOpen = 8
+    private var panels: [NSPanel] = []
+    private let exitWhenAllClosed: Bool
+
+    init(exitWhenAllClosed: Bool = false) {
+        self.exitWhenAllClosed = exitWhenAllClosed
+    }
+
+    func show(_ report: Report) {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        else { return }
+        let area = screen.visibleFrame
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 400))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        let text = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
+        text.isEditable = false
+        text.isSelectable = true
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.autoresizingMask = [.width]
+        text.minSize = NSSize(width: 0, height: 0)
+        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        text.textContainerInset = NSSize(width: 10, height: 10)
+        text.textContainer?.widthTracksTextView = true
+        text.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: .greatestFiniteMagnitude)
+        text.textStorage?.setAttributedString(attributed(report))
+        scroll.documentView = text
+
+        var height: CGFloat = 300
+        if let layout = text.layoutManager, let container = text.textContainer {
+            layout.ensureLayout(for: container)
+            height = layout.usedRect(for: container).height + 2 * text.textContainerInset.height + 4
+        }
+        height = min(max(height, 100), area.height * 0.8)
+
+        let offset = CGFloat(panels.count % Self.maxOpen) * 28
+        let panel = ReportPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.width, height: height),
+            styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        panel.title = report.title
+        panel.contentView = scroll
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - Self.width - 16 - offset, y: area.maxY - 8 - offset))
+        panel.orderFrontRegardless()
+        panels.append(panel)
+        while panels.count > Self.maxOpen { panels.removeFirst().close() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        panels.removeAll { $0 === notification.object as? NSPanel }
+        if exitWhenAllClosed, panels.isEmpty { exit(0) }
+    }
+
+    private func attributed(_ report: Report) -> NSAttributedString {
+        let regular = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.headIndent = ("0" as NSString).size(withAttributes: [.font: regular]).width * 9
+        let result = NSMutableAttributedString()
+        for line in report.lines {
+            var attributes: [NSAttributedString.Key: Any] = [
+                .font: regular, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph,
+            ]
+            switch line.style {
+            case .title:
+                attributes[.font] = NSFont.monospacedSystemFont(ofSize: 13, weight: .bold)
+            case .plain, .field:
+                break
+            case .warning:
+                attributes[.font] = bold
+                attributes[.foregroundColor] = NSColor.systemRed
+                attributes[.backgroundColor] = NSColor.systemRed.withAlphaComponent(0.12)
+            case .agent:
+                attributes[.font] = bold
+                attributes[.foregroundColor] = NSColor.systemOrange
+                attributes[.backgroundColor] = NSColor.systemOrange.withAlphaComponent(0.15)
+            case .quiet:
+                attributes[.foregroundColor] = NSColor.secondaryLabelColor
+            }
+            result.append(NSAttributedString(string: line.text + "\n", attributes: attributes))
+        }
+        return result
+    }
+}
+
+// MARK: - Main
+
+#if !TESTING
+@main
+enum Main {
+    static func main() {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        signal(SIGPIPE, SIG_IGN)
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        let rest = Array(arguments.dropFirst())
+        switch arguments.first {
+        case nil: watch(demo: false)
+        case "--demo" where rest.isEmpty: watch(demo: true)
+        case "--replay" where rest.count <= 1: replay(path: rest.first)
+        case "approved" where rest.isEmpty: listApproved()
+        case "approve" where !rest.isEmpty: approve(rest)
+        case "remove" where !rest.isEmpty: remove(rest)
+        case "-h", "--help": usage(0)
+        default: usage(1)
+        }
+    }
+
+    static func watch(demo: Bool) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let windows = Windows(exitWhenAllClosed: demo)
+        let deliver: Watcher.Deliver = { report, window in
+            print(plainText(report) + "\n")
+            if window { DispatchQueue.main.async { windows.show(report) } }
+        }
+
+        if demo {
+            let dialog = Dialog(
+                timestamp: "", pid: getpid(), name: "touchid-watcher",
+                reason: "read DEMO_TOKEN for touchid-watcher-demo", matchedBy: .requestID)
+            var report = dialogReport(
+                dialog, chain: walkChain(from: getpid(), in: LiveProcesses()),
+                approved: loadApprovals(), agents: builtInAgents())
+            report.title = "DEMO, no real dialog: " + report.title
+            deliver(report, true)
+            app.run()
+            return
+        }
+
+        let watcher = Watcher(deliver: deliver)
+        if let problem = LiveProcesses().executable(getpid()).map({ protectionProblem($0) }) ?? "its path is unknown" {
+            deliver(problemReport("""
+                Programs running as you could change this watcher: \(problem).
+                Install it with make install, which makes root its owner.
+                """), true)
+        }
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Watching for Touch ID and password dialogs")
+        let signals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler {
+                watcher.stop()
+                exit(0)
+            }
+            source.resume()
+            return source
+        }
+        watcher.start()
+        withExtendedLifetime((activity, signals)) { app.run() }
+    }
+
+    static func replay(path: String?) {
+        let handle = path.map { FileHandle(forReadingAtPath: $0) } ?? FileHandle.standardInput
+        guard let handle else { fail("can't read \(path ?? "")") }
+        let text = String(decoding: handle.readDataToEndOfFile(), as: UTF8.self)
+        let approved = loadApprovals()
+        let agents = builtInAgents()
+        let chain = Chain(notes: ["Replay: processes are not looked up, since their pids may belong to other programs by now."])
+        for finding in findings(inRecording: text) {
+            let report: Report
+            switch finding {
+            case .dialog(let dialog):
+                report = dialogReport(dialog, chain: chain, approved: approved, agents: agents)
+            case .unanswered(let request, let timestamp):
+                report = unansweredReport(request, timestamp: timestamp, chain: chain, agents: agents)
+            case .problem(_, let text):
+                report = problemReport(text)
+            }
+            print(plainText(report) + "\n")
+        }
+    }
+
+    static func listApproved() {
+        let list = loadApprovals()
+        if let problem = list.problem { fail(problem) }
+        if list.approvals.isEmpty { print("No build is approved yet.") }
+        for approval in list.approvals {
+            print("\(approval.cdhash)  \(visible(approval.approved))  \(visible(approval.path))")
+        }
+    }
+
+    static func approve(_ paths: [String]) {
+        var approvals = editableApprovals("approve")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        for path in paths {
+            let file = canonicalPath(path)
+            guard FileManager.default.fileExists(atPath: file) else { fail("no file at \(path)") }
+            do {
+                let hash = try fileCDHash(file)
+                approvals = approving(Approval(cdhash: hash, path: file, approved: formatter.string(from: Date())), in: approvals)
+                print("approved \(hash)  \(file)")
+            } catch {
+                fail("\(error)")
+            }
+        }
+        save(approvals)
+    }
+
+    static func remove(_ selectors: [String]) {
+        var approvals = editableApprovals("remove")
+        for selector in selectors {
+            let path = canonicalPath(selector)
+            let kept = approvals.filter { $0.cdhash != selector.lowercased() && $0.path != path }
+            guard kept.count < approvals.count else { fail("no approved build has the path or code hash \(selector)") }
+            approvals = kept
+            print("removed \(selector)")
+        }
+        save(approvals)
+    }
+
+    /// The approved list, for a command that changes it: only root may.
+    static func editableApprovals(_ command: String) -> [Approval] {
+        guard geteuid() == 0 else {
+            fail("\(command) changes the root-owned approved list: run sudo \(installedPath) \(command) ...")
+        }
+        let list = loadApprovals()
+        if let problem = list.problem { fail(problem) }
+        return list.approvals
+    }
+
+    static func save(_ approvals: [Approval]) {
+        do { try saveApprovals(approvals) } catch { fail("\(error)") }
+    }
+
+    static func usage(_ status: Int32) -> Never {
+        let text = """
+            usage: touchid-watcher                  watch, with a window per dialog (the LaunchAgent runs this)
+                   touchid-watcher --demo           show a sample window, no dialog needed
+                   touchid-watcher --replay [FILE]  read recorded ndjson (default: stdin),
+                                                    e.g. from log show --style ndjson
+                   touchid-watcher approved         list the approved builds
+                   sudo \(installedPath) approve PATH...      approve the builds at these paths
+                   sudo \(installedPath) remove PATH|HASH...  withdraw approvals
+            The approved list is \(approvedListPath).
+            """
+        FileHandle.standardError.write(Data((text + "\n").utf8))
+        exit(status)
+    }
+
+    static func fail(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("touchid-watcher: \(message)\n".utf8))
+        exit(1)
+    }
+}
+#endif

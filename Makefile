@@ -1,0 +1,73 @@
+LABEL   := local.touchid-watcher
+BIN     := /usr/local/bin/touchid-watcher
+PLIST   := /Library/LaunchAgents/$(LABEL).plist
+DATA    := /Library/Application Support/touchid-watcher
+LOG     := $(HOME)/Library/Logs/touchid-watcher.log
+DOMAIN   = gui/$(shell id -u)
+
+.PHONY: build test e2e demo run install approve approved uninstall status clean
+
+build: build/touchid-watcher
+
+build/touchid-watcher: touchid-watcher.swift
+	@mkdir -p build
+	swiftc -O -parse-as-library touchid-watcher.swift -o $@
+
+build/tests: touchid-watcher.swift tests/tests.swift
+	@mkdir -p build
+	swiftc -parse-as-library -D TESTING touchid-watcher.swift tests/tests.swift -o $@
+
+build/e2e/touchid-watcher-e2e: e2e/unapproved-program.swift
+	@mkdir -p build/e2e
+	swiftc -O e2e/unapproved-program.swift -o $@
+
+# Tests that need no dialog.
+test: build/tests
+	build/tests
+
+# Raises a real dialog from a program you never approved and checks that the
+# installed watcher flagged it. Set WATCHER_LOG to check a watcher that writes
+# elsewhere, E2E_TIMEOUT to close the dialog sooner or later than after 20 s.
+e2e: build/e2e/touchid-watcher-e2e
+	sh e2e/run.sh build/e2e/touchid-watcher-e2e "$(or $(WATCHER_LOG),$(LOG))" $(or $(E2E_TIMEOUT),20)
+
+# A sample window for this shell's own chain, without any dialog.
+demo: build/touchid-watcher
+	build/touchid-watcher --demo
+
+# The watcher in this terminal, for trying changes without installing them.
+run: build/touchid-watcher
+	build/touchid-watcher
+
+# Builds as you, then copies with sudo: root owns the binary, the LaunchAgent and the
+# folder of the approved list. What gets installed is whatever this checkout holds now.
+install: build/touchid-watcher
+	@mkdir -p build "$(dir $(LOG))"
+	sed -e 's|@LABEL@|$(LABEL)|' -e 's|@BIN@|$(BIN)|' -e 's|@LOG@|$(LOG)|' launchd.plist.in > build/$(LABEL).plist
+	-launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null
+	sudo install -o root -g wheel -m 755 build/touchid-watcher $(BIN)
+	sudo install -o root -g wheel -m 644 build/$(LABEL).plist $(PLIST)
+	sudo install -d -o root -g wheel -m 755 "$(DATA)"
+	launchctl bootstrap $(DOMAIN) $(PLIST) || { sleep 2; launchctl bootstrap $(DOMAIN) $(PLIST); } \
+		|| sudo launchctl bootstrap $(DOMAIN) $(PLIST)
+	@echo "installed; it logs to $(LOG)"
+	@echo "approve each program you trust with: make approve FILE=path/to/program"
+
+# Approves the build at FILE: run it again after the program is rebuilt or updated.
+approve:
+	@test -n "$(FILE)" || { echo "usage: make approve FILE=path/to/program" >&2; exit 2; }
+	sudo $(BIN) approve "$(FILE)"
+
+approved:
+	@$(BIN) approved
+
+uninstall:
+	-launchctl bootout $(DOMAIN)/$(LABEL)
+	sudo rm -f $(PLIST) $(BIN)
+	@echo "removed; kept $(DATA)/approved.json and $(LOG)"
+
+status:
+	@launchctl print $(DOMAIN)/$(LABEL) | grep -E '^\s*(state|pid|last exit code) =' || echo "not loaded"
+
+clean:
+	rm -rf build
