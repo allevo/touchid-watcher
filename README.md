@@ -236,9 +236,12 @@ Notes at the end of the chain point out evidence that may be broken:
 - *pid probably reused*: a parent started after its child.
 - *pid has exited*: the chain stops at that process.
 
-Press Esc or click the close button to close a window. It never takes focus from the
-dialog. At most 8 windows stay open; the oldest closes first. Every report also goes to
-the log file.
+A dialog's window closes by itself when the dialog closes: once you approve, deny or
+cancel it, or the program that asked withdraws it. The log file records when. Warnings stay
+until you close them, and so does the window of a dialog the program draws itself, since
+the watcher doesn't follow when that one closes. Press Esc or click the close button to
+close a window sooner. A window never takes focus from the dialog. At most 8 windows stay
+open; the oldest closes first. Every report also goes to the log file.
 
 ## When it stops understanding macOS
 
@@ -266,7 +269,7 @@ After each macOS update, run `make e2e`.
 It runs:
 
 ```
-log stream --style ndjson --predicate '(process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name")) OR (process == "securityd" AND subsystem == "com.apple.securityd" AND (eventMessage BEGINSWITH "displaying keychain prompt for " OR eventMessage BEGINSWITH "new SecurityAgentXPCQuery("))'
+log stream --style ndjson --predicate '(process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name" OR eventMessage BEGINSWITH "RemoteUI completed rid:")) OR (process == "securityd" AND subsystem == "com.apple.securityd" AND (eventMessage BEGINSWITH "displaying keychain prompt for " OR eventMessage BEGINSWITH "new SecurityAgentXPCQuery(" OR (eventMessage BEGINSWITH "SecurityAgentXPCQuery(" AND eventMessage ENDSWITH ") dying")))'
 ```
 
 coreauthd shows a dialog in one of two ways, and the watcher follows both.
@@ -280,6 +283,8 @@ programs. For one prompt, coreauthd logs, in this order:
 3. `showing UI: <LACRemoteUIParams ID:102172-95498-0, … pid: 55989, …>`. This is the
    trigger: it appears only when a dialog is on screen. Its ID starts with the request's
    `rid`, which ties the dialog to its reason text.
+4. `RemoteUI completed rid: 102172`: the dialog has closed, whether you approved, denied or
+   cancelled it or the program withdrew it. The window for that `rid` closes.
 
 **The program draws the dialog itself** (`uiDelegate:1`): System Settings, the lock screen.
 coreauthd logs the request and runs the sensor, but never logs `showing UI`. An
@@ -305,6 +310,10 @@ name it. securityd, which runs as root, logs on the thread that handles the requ
    dialog. securityd logs this for every dialog it has SecurityAgent show. One without a
    keychain prompt on the same thread just before it gets its own window (see
    [When it stops understanding macOS](#when-it-stops-understanding-macos)).
+3. `SecurityAgentXPCQuery(0x…) dying`: the dialog has closed. When it comes on the same
+   thread, with the same address, as the query that showed a keychain prompt, that
+   prompt's window closes. The thread waits for the answer, so it handles no other request
+   meanwhile.
 
 The dialog stays open until you answer it, even after the program exits. Apple's logging
 profile for `com.apple.securityd`, on the sealed system volume
@@ -341,10 +350,13 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
     none; `tests/fixtures/coreauthd-own-dialogs.ndjson` has two lock-screen unlocks,
     System Settings' Login Items and a Chrome dialog;
     `tests/fixtures/securityd-keychain-prompts.ndjson` has five keychain dialogs from
-    `security`, each with its SecurityAgent query;
+    `security`, each with its SecurityAgent query and the end of that query when you
+    denied it; `tests/fixtures/coreauthd-closed-dialogs.ndjson` has two Touch ID dialogs
+    that closed, one cancelled by the user and one withdrawn by the program;
   - made-up edge cases (bare and escaped reasons, forged text inside reasons and names,
     unknown formats, requests without a dialog, keychain prompts whose path or access list
-    imitates the pid, SecurityAgent queries that no keychain prompt explains);
+    imitates the pid, SecurityAgent queries that no keychain prompt explains, ends of
+    dialogs that belong to another dialog or to none);
   - chain walking on fake process tables (exited parent, loop, reused PID, launchd
     parent), and the highlights;
   - the approved list: the ownership checks on the file and every folder above it, and
@@ -359,11 +371,12 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
 - `make e2e` builds `touchid-watcher-e2e`, a program you never approved that asks the way
   a command-line tool guarding a Secure Enclave key does (`evaluateAccessControl`,
   `.useKeyKeyExchange`). It raises a real dialog that closes by itself after 20 s, then
-  checks that the installed watcher logged it with NOT AN APPROVED BUILD. Touching the
-  sensor or cancelling is harmless. Then `e2e/keychain.sh` creates a throwaway keychain,
+  checks that the installed watcher logged it with NOT AN APPROVED BUILD, and saw it close.
+  Touching the sensor or cancelling is harmless. Then `e2e/keychain.sh` creates a throwaway keychain,
   kept out of your search list and deleted at the end, holding an item that trusts no
   program, and has `/usr/bin/security` read it. Click Deny in the keychain dialog. It checks
-  that the watcher logged a keychain dialog for that pid. To check a watcher started with
+  that the watcher logged a keychain dialog for that pid and, once you answered, saw it
+  close. To check a watcher started with
   `make run`, set `WATCHER_LOG` to the file its output goes to.
 - `make demo` shows a sample window for your shell's own chain, with no dialog.
 - `touchid-watcher --replay FILE` reads recorded ndjson, for example from
@@ -377,8 +390,8 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
   verified on macOS 26 (Darwin 25.6). The watcher reports what it doesn't recognize (see
   above), but a change it can't see is possible. Run `make e2e` after updates.
 - **The watcher runs as you, to draw on your screen.** Any program running as you can stop
-  it (`kill`, `launchctl bootout`), write fake lines into its log file, or open a lookalike
-  window. Root owning its files stops a program from changing the watcher, not from
+  it (`kill`, `launchctl bootout`), close its windows, write fake lines into its log file,
+  or open a lookalike window. Root owning its files stops a program from changing the watcher, not from
   imitating it. Hence the rule: no window, deny.
 - **Code can be injected into an approved build without the hardened runtime.** A program
   running as you can make such a build run its code, for example with

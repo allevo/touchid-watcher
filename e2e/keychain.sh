@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end check for keychain dialogs: /usr/bin/security asks to read an item that trusts
 # no program, in a throwaway keychain kept out of your search list, and the running watcher
-# must log a keychain dialog for its pid. securityd keeps the dialog open until you answer
-# it, even after the program exits: click Deny.
+# must log a keychain dialog for its pid, and see it close once you answer. securityd keeps
+# the dialog open until you answer it, even after the program exits: click Deny.
 # usage: keychain.sh WATCHER_LOG [TIMEOUT_SECONDS]
 set -eu
 log=$1
@@ -35,8 +35,10 @@ while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$timeout" ]; do
     sleep 1
     waited=$((waited + 1))
 done
+answered=yes
 if kill -0 "$pid" 2>/dev/null; then
     kill "$pid" 2>/dev/null || true
+    answered=no
     echo "No answer after $timeout s. The dialog stays on screen until you click Deny."
 fi
 wait "$pid" 2>/dev/null || true
@@ -51,3 +53,19 @@ if [ -z "$record" ]; then
 fi
 printf '\n%s\n\n' "$record"
 echo "PASS: the watcher logged the keychain dialog of pid $pid"
+
+if [ "$answered" = no ]; then
+    echo "Not checked: whether its window closes with it, since the dialog is still open."
+    exit 0
+fi
+waited=0
+until tail -c "+$((start + 1))" "$log" | grep -qF "dialog for pid $pid closed (" || [ "$waited" -ge 5 ]; do
+    sleep 1
+    waited=$((waited + 1))
+done
+if tail -c "+$((start + 1))" "$log" | grep -qF "dialog for pid $pid closed ("; then
+    echo "PASS: the watcher saw the keychain dialog of pid $pid close, and closed its window"
+else
+    echo "FAIL: the watcher didn't see the keychain dialog of pid $pid close, so its window stayed open" >&2
+    exit 1
+fi

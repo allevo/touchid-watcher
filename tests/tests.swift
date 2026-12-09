@@ -45,6 +45,11 @@ func keychainPrompt(_ path: String, pid: Int32, acl: String = "<AclValidationCon
 }
 
 let agentQuery = "new SecurityAgentXPCQuery(0x16ba9a3a0)"
+let agentQueryEnd = "SecurityAgentXPCQuery(0x16ba9a3a0) dying"
+
+func closed(_ findings: [Finding]) -> [Dialog] {
+    findings.compactMap { if case .closed(let dialog, _) = $0 { dialog } else { nil } }
+}
 
 func problems(_ findings: [Finding]) -> [String] {
     findings.compactMap { if case .problem(_, let text) = $0 { text } else { nil } }
@@ -122,11 +127,13 @@ enum Tests {
         recordedLog()
         recordedOwnDialogs()
         recordedKeychainPrompts()
+        recordedClosedDialogs()
         logLines()
         options()
         messages()
         correlation()
         keychainCorrelation()
+        closing()
         chains()
         approvedLists()
         assessments()
@@ -168,15 +175,33 @@ enum Tests {
     }
 
     static func recordedKeychainPrompts() {
-        test("recorded macOS 26 log: five keychain prompts from security, each with its SecurityAgent query") {
+        test("recorded macOS 26 log: five keychain prompts from security, each with its SecurityAgent query, each denied") {
             let text = try String(contentsOf: fixtures.appendingPathComponent("securityd-keychain-prompts.ndjson"), encoding: .utf8)
             let found = findings(inRecording: text)
             let shown = dialogs(found)
-            checkEqual(found.count, shown.count)
+            checkEqual(found.count, 2 * shown.count)
             checkEqual(shown.map(\.pid), [63264, 63655, 64845, 65073, 68945])
             checkEqual(Set(shown.map(\.kind)), [.keychain])
             checkEqual(Set(shown.map(\.name)), ["/usr/bin/security"])
             checkEqual(shown.first?.timestamp, "2026-12-09 10:14:57.801541+0100")
+            checkEqual(closed(found), shown)
+            checkEqual(found.first(where: { if case .closed = $0 { true } else { false } }),
+                       .closed(shown[0], timestamp: "2026-12-09 10:16:25.430918+0100"))
+        }
+    }
+
+    static func recordedClosedDialogs() {
+        test("recorded macOS 26 log: Touch ID dialogs closed by the user and by the program") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("coreauthd-closed-dialogs.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(shown.map(\.pid), [62827, 76197])
+            checkEqual(shown.map(\.key), [.request(108229), .request(108246)])
+            checkEqual(shown.map(\.reason), ["read TOKEN for example-app", "show a test dialog for touchid-watcher"])
+            checkEqual(found, [
+                .dialog(shown[0]), .closed(shown[0], timestamp: "2026-12-09 10:15:18.903303+0100"),
+                .dialog(shown[1]), .closed(shown[1], timestamp: "2026-12-09 11:00:11.615278+0100"),
+            ])
         }
     }
 
@@ -259,8 +284,11 @@ enum Tests {
             checkEqual(parseMessage(keychainPrompt("/Applications/My App.app", pid: 7, acl: "<private>")),
                        .keychainPrompt(pid: 7, path: "/Applications/My App.app"))
             checkEqual(parseMessage("displaying keychain prompt for <private>(7); ACL: <private>"), .keychainPrompt(pid: 7, path: "<private>"))
-            checkEqual(parseMessage(agentQuery), .agentQuery)
+            checkEqual(parseMessage(agentQuery), .agentQuery(query: "0x16ba9a3a0"))
             checkEqual(parseMessage("new SecurityAgentXPCQuery(something)"), nil)
+            checkEqual(parseMessage(agentQueryEnd), .agentQueryEnded(query: "0x16ba9a3a0"))
+            checkEqual(parseMessage("SecurityAgentXPCQuery(0x16ba9a3a0) dying again"), nil)
+            checkEqual(parseMessage("SecurityAgentXPCQuery(something) dying"), nil)
             checkEqual(parseMessage("displaying keychain prompt for /usr/bin/security"), nil)
         }
         test("messages: a keychain prompt whose path or ACL imitates the pid is not read") {
@@ -268,6 +296,12 @@ enum Tests {
             checkEqual(parseMessage(keychainPrompt("/tmp/x", pid: 66, acl: "<KeychainPromptAclSubject(desc:a(1); ACL: b)>")), nil)
             checkEqual(parseMessage(keychainPrompt("/tmp/x(1)", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/x(1)"))
             checkEqual(parseMessage(keychainPrompt("/tmp/é\u{301}(1);", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/é\u{301}(1);"))
+        }
+        test("messages: a dialog closed") {
+            checkEqual(parseMessage("RemoteUI completed rid: 108229"), .uiCompleted(requestID: 108229))
+            checkEqual(parseMessage("RemoteUI completed rid: -2"), .uiCompleted(requestID: 4_294_967_294))
+            checkEqual(parseMessage("RemoteUI completed rid: 108229 and more"), nil)
+            checkEqual(parseMessage("RemoteUI completed rid: 99999999999"), nil)
         }
         test("messages: names, including ones that imitate the message") {
             checkEqual(parseMessage("Determined name example-tool and bundle ID (null) for pid 55989"), .name(pid: 55989, name: "example-tool"))
@@ -291,7 +325,8 @@ enum Tests {
             _ = correlator.handle(event(request(1, pid: 5, options: "    2 = \"first\";\n")), at: t0)
             _ = correlator.handle(event("Determined name tool and bundle ID (null) for pid 5"), at: t0)
             let found = correlator.handle(event(showing(99, pid: 5)), at: t0)
-            checkEqual(dialogs(found), [Dialog(timestamp: "2026-12-03 11:21:09.000000+0100", pid: 5, name: "tool", reason: "first", matchedBy: .pid)])
+            checkEqual(dialogs(found), [Dialog(timestamp: "2026-12-03 11:21:09.000000+0100", pid: 5, name: "tool", reason: "first", matchedBy: .pid,
+                                               key: .request(99))])
         }
         test("correlation: a dialog with no request or name still gets reported") {
             let found = Correlator().handle(event(showing(3, pid: 8)), at: t0)
@@ -367,7 +402,7 @@ enum Tests {
             let correlator = Correlator()
             let found = correlator.handle(event(keychainPrompt("/usr/bin/security", pid: 63264), at: "ts", thread: 4), at: t0)
             checkEqual(dialogs(found), [Dialog(timestamp: "ts", pid: 63264, name: "/usr/bin/security", reason: nil,
-                                               matchedBy: .nothing, kind: .keychain)])
+                                               matchedBy: .nothing, kind: .keychain, key: .securitydThread(4))])
             checkEqual(correlator.handle(event(agentQuery, thread: 4), at: t0), [])
             checkEqual(correlator.expire(at: t0 + 10), [])
         }
@@ -405,6 +440,65 @@ enum Tests {
                 }
                 checkEqual(correlator.handle(event(agentQuery, thread: 3), at: t0), [])
             }
+        }
+    }
+
+    static func closing() {
+        test("closing: a Touch ID dialog closes with its own request, once") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(showing(1, pid: 5)), at: t0)
+            let other = dialogs(correlator.handle(event(showing(2, pid: 6)), at: t0))
+            checkEqual(correlator.handle(event("RemoteUI completed rid: 3"), at: t0), [])
+            checkEqual(correlator.handle(event("RemoteUI completed rid: 2", at: "end"), at: t0 + 1), [.closed(other[0], timestamp: "end")])
+            checkEqual(correlator.handle(event("RemoteUI completed rid: 2"), at: t0 + 1), [])
+            checkEqual(closed(correlator.handle(event("RemoteUI completed rid: 1"), at: t0 + 600)).map(\.pid), [5])
+        }
+        test("closing: a dialog without a request id, or drawn by the program, never closes") {
+            let correlator = Correlator()
+            checkEqual(dialogs(correlator.handle(event("showing UI: <Other pid: 7>"), at: t0)).map(\.key), [nil])
+            let own = "evaluatePolicy:1 options:{\n    1023 = 0;\n}, uiDelegate:1 on ContextProxy[729:0:171:4093] rid:740"
+            checkEqual(dialogs(correlator.handle(event(own), at: t0)).map(\.key), [nil])
+            checkEqual(correlator.handle(event("RemoteUI completed rid: 740"), at: t0), [])
+        }
+        test("closing: a keychain dialog closes when its SecurityAgent query ends on its thread") {
+            let correlator = Correlator()
+            let shown = dialogs(correlator.handle(event(keychainPrompt("/usr/bin/security", pid: 5), thread: 4), at: t0))
+            _ = correlator.handle(event(agentQuery, thread: 4), at: t0)
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 9), at: t0 + 1), [])
+            checkEqual(correlator.handle(event("SecurityAgentXPCQuery(0x1) dying", thread: 4), at: t0 + 1), [])
+            checkEqual(correlator.handle(event(agentQueryEnd, at: "end", thread: 4), at: t0 + 1), [.closed(shown[0], timestamp: "end")])
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 4), at: t0 + 1), [])
+        }
+        test("closing: a SecurityAgent query that no known prompt explains closes nothing") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(agentQuery, thread: 4), at: t0)
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 4), at: t0), [])
+            _ = correlator.handle(event(keychainPrompt("/tmp/x(1); ACL: y", pid: 66), thread: 3), at: t0)
+            _ = correlator.handle(event(agentQuery, thread: 3), at: t0)
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 3), at: t0), [])
+        }
+        test("closing: a keychain prompt ending before its SecurityAgent query starts closes nothing") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(keychainPrompt("/usr/bin/security", pid: 5), thread: 4), at: t0)
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 4), at: t0), [])
+        }
+        test("closing: a new prompt on the thread replaces the one it tracked") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(keychainPrompt("/a", pid: 1), thread: 4), at: t0)
+            _ = correlator.handle(event(agentQuery, thread: 4), at: t0)
+            _ = correlator.handle(event(keychainPrompt("/tmp/x(1); ACL: y", pid: 66), thread: 4), at: t0 + 60)
+            _ = correlator.handle(event(agentQuery, thread: 4), at: t0 + 60)
+            checkEqual(correlator.handle(event(agentQueryEnd, thread: 4), at: t0 + 61), [])
+            let second = dialogs(correlator.handle(event(keychainPrompt("/b", pid: 2), thread: 4), at: t0 + 120))
+            _ = correlator.handle(event(agentQuery, thread: 4), at: t0 + 120)
+            checkEqual(closed(correlator.handle(event(agentQueryEnd, thread: 4), at: t0 + 121)), second)
+        }
+        test("closing: the report names the dialog, and the window knows which dialog it is about") {
+            let dialog = Dialog(timestamp: "2026-12-09 10:14:57.801541+0100", pid: 63264, name: "/usr/bin/security", reason: nil,
+                                matchedBy: .nothing, kind: .keychain, key: .securitydThread(4))
+            checkEqual(dialogReport(dialog, chain: Chain(), approved: approvedList, agents: agents).dialog, .securitydThread(4))
+            checkEqual(plainText(closedReport(dialog, timestamp: "2026-12-09 10:16:25.430918+0100")),
+                       "==== 10:16:25  Keychain access dialog for pid 63264 closed (shown at 10:14:57) ====")
         }
     }
 

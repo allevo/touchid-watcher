@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end check: a program you never approved raises a real dialog, and the running
-# watcher must log it with NOT AN APPROVED BUILD. Its window shows the highlight meanwhile.
+# watcher must log it with NOT AN APPROVED BUILD. Its window shows the highlight meanwhile,
+# and must close with the dialog.
 # usage: run.sh UNAPPROVED_PROGRAM WATCHER_LOG [TIMEOUT_SECONDS]
 set -eu
 fake=$1
@@ -32,5 +33,17 @@ if printf '%s\n' "$record" | grep -q '^⚠ NOT AN APPROVED BUILD'; then
     echo "PASS: the watcher flagged pid $pid with NOT AN APPROVED BUILD"
 else
     echo "FAIL: the watcher logged pid $pid without NOT AN APPROVED BUILD" >&2
+    exit 1
+fi
+
+waited=0
+until tail -c "+$((start + 1))" "$log" | grep -qF "dialog for pid $pid closed (" || [ "$waited" -ge 5 ]; do
+    sleep 1
+    waited=$((waited + 1))
+done
+if tail -c "+$((start + 1))" "$log" | grep -qF "dialog for pid $pid closed ("; then
+    echo "PASS: the watcher saw the dialog of pid $pid close, and closed its window"
+else
+    echo "FAIL: the watcher didn't see the dialog of pid $pid close, so its window stayed open" >&2
     exit 1
 fi

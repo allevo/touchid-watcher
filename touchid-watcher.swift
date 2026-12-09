@@ -22,22 +22,29 @@ let installedPath = "/usr/local/bin/touchid-watcher"
 
 // MARK: - The log
 
-/// Selects coreauthd's messages about requests, dialog names and dialogs shown, and
-/// securityd's about the dialogs it has SecurityAgent show: the keychain's "allow access"
-/// prompt, and any dialog at all. Apple's logging profile for com.apple.securityd makes its
-/// messages public, so the program's path is readable too.
+/// Selects coreauthd's messages about requests, dialog names and dialogs shown and closed,
+/// and securityd's about the dialogs it has SecurityAgent show and close: the keychain's
+/// "allow access" prompt, and any dialog at all. Apple's logging profile for
+/// com.apple.securityd makes its messages public, so the program's path is readable too.
 let logPredicate = """
     (process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
     eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR \
-    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name")) OR \
+    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name" OR \
+    eventMessage BEGINSWITH "\(uiCompletedPrefix)")) OR \
     (process == "securityd" AND subsystem == "com.apple.securityd" AND (\
-    eventMessage BEGINSWITH "\(keychainPromptPrefix)" OR eventMessage BEGINSWITH "\(agentQueryPrefix)"))
+    eventMessage BEGINSWITH "\(keychainPromptPrefix)" OR eventMessage BEGINSWITH "\(agentQueryPrefix)" OR \
+    (eventMessage BEGINSWITH "\(agentQueryEndPrefix)" AND eventMessage ENDSWITH "\(agentQueryEndSuffix)")))
     """
 
+/// coreauthd's dialog for a request has closed: approved, denied, cancelled or withdrawn.
+let uiCompletedPrefix = "RemoteUI completed rid:"
 /// securityd is about to have SecurityAgent ask whether a program may use a keychain item.
 let keychainPromptPrefix = "displaying keychain prompt for "
 /// securityd contacts SecurityAgent to show a dialog, whichever it is.
 let agentQueryPrefix = "new SecurityAgentXPCQuery("
+/// securityd is done with a SecurityAgent query: its dialog has closed.
+let agentQueryEndPrefix = "SecurityAgentXPCQuery("
+let agentQueryEndSuffix = ") dying"
 
 /// The format strings of the messages the watcher understands, as macOS 26 logs them.
 /// Each log entry carries its format string, so a new one means macOS changed.
@@ -46,8 +53,10 @@ let knownFormats: Set<String> = [
     "evaluatePolicy:%d options:%{public}@, uiDelegate:%d on %{public}@ rid:%u",
     "Determined name %{public}@ and bundle ID %{public}@ for pid %d",
     "showing UI: %{public}@",
+    "RemoteUI completed rid: %d",
     "displaying keychain prompt for %s(%d); ACL: %@",
     "new SecurityAgentXPCQuery(%p)",
+    "SecurityAgentXPCQuery(%p) dying",
 ]
 
 /// LocalAuthentication's option keys, as they appear in a request's options.
@@ -128,11 +137,16 @@ enum Message: Equatable {
     case name(pid: Int32, name: String)
     /// A dialog is on screen. Its ID starts with the id of the request it is for.
     case showingUI(requestID: UInt64?, pid: Int32)
+    /// The dialog for this request has closed.
+    case uiCompleted(requestID: UInt64)
     /// securityd is having SecurityAgent ask whether the process may use a keychain item.
     /// `path` is securityd's path for the process's code; the dialog names it after it.
     case keychainPrompt(pid: Int32, path: String)
-    /// securityd is contacting SecurityAgent to show a dialog, whichever it is.
-    case agentQuery
+    /// securityd is contacting SecurityAgent to show a dialog, whichever it is. `query` is
+    /// the address securityd logs for it, which its end repeats.
+    case agentQuery(query: String)
+    /// securityd is done with the SecurityAgent query at this address: its dialog has closed.
+    case agentQueryEnded(query: String)
 }
 
 private func regex(_ pattern: String, _ options: NSRegularExpression.Options = []) -> NSRegularExpression {
@@ -157,8 +171,10 @@ private let namePattern = regex(
     #"^Determined name (.*) and bundle ID (.*) for pid (\d+)$"#, .dotMatchesLineSeparators)
 private let showingIDPattern = regex(#"^showing UI: <\w+ ID:(\d+)-"#)
 private let showingPIDPattern = regex(#"[<,\s]pid: (\d+)\s*[,>]"#)
+private let uiCompletedPattern = regex(#"^RemoteUI completed rid: (-?\d+)$"#)
 private let keychainPIDPattern = regex(#"\((\d+)\); ACL: "#)
-private let agentQueryPattern = regex(#"^new SecurityAgentXPCQuery\(0x[0-9a-fA-F]+\)$"#)
+private let agentQueryPattern = regex(#"^new SecurityAgentXPCQuery\((0x[0-9a-fA-F]+)\)$"#)
+private let agentQueryEndPattern = regex(#"^SecurityAgentXPCQuery\((0x[0-9a-fA-F]+)\) dying$"#)
 
 /// The pid and path in "displaying keychain prompt for %s(%d); ACL: %@". Both the path and
 /// the ACL (whose descriptions the item's creator wrote) can hold any text, so the message
@@ -180,7 +196,15 @@ func isKeychainPrompt(_ text: String) -> Bool { text.utf8.starts(with: keychainP
 /// The message's meaning, or nil when the watcher can't read it.
 func parseMessage(_ text: String) -> Message? {
     if isKeychainPrompt(text) { return parseKeychainPrompt(text) }
-    if text.hasPrefix(agentQueryPrefix) { return firstMatch(agentQueryPattern, in: text) != nil ? .agentQuery : nil }
+    if text.hasPrefix(agentQueryPrefix) { return firstMatch(agentQueryPattern, in: text).map { .agentQuery(query: $0[0]) } }
+    if text.hasPrefix(agentQueryEndPrefix) {
+        return firstMatch(agentQueryEndPattern, in: text).map { .agentQueryEnded(query: $0[0]) }
+    }
+    if text.hasPrefix(uiCompletedPrefix) {
+        // Logged with %d, while requests carry it with %u: the same 32 bits.
+        guard let rid = firstMatch(uiCompletedPattern, in: text).flatMap({ Int32($0[0]) }) else { return nil }
+        return .uiCompleted(requestID: UInt64(UInt32(bitPattern: rid)))
+    }
     if text.hasPrefix("showing UI:") {
         guard let pid = firstMatch(showingPIDPattern, in: text).flatMap({ Int32($0[0]) }) else { return nil }
         let id = firstMatch(showingIDPattern, in: text).flatMap { UInt64($0[0]) }
@@ -343,6 +367,17 @@ enum DialogKind: Equatable {
     /// SecurityAgent, for securityd: whether a program may use an item in a keychain kept in
     /// a file, such as the login keychain (the "allow access" prompt).
     case keychain
+
+    var name: String { self == .keychain ? "Keychain access dialog" : "Touch ID / password dialog" }
+}
+
+/// What ties a dialog to the message that says it closed.
+enum DialogKey: Hashable {
+    /// coreauthd's request id, which starts the dialog's ID in "showing UI".
+    case request(UInt64)
+    /// The securityd thread that logged the keychain prompt. It waits for the answer, so it
+    /// handles no other request until the dialog closes.
+    case securitydThread(UInt64)
 }
 
 struct Dialog: Equatable {
@@ -358,6 +393,8 @@ struct Dialog: Equatable {
     /// The texts the program sent with its request; see `Request.texts`.
     var texts: [String: String] = [:]
     var kind = DialogKind.touchID
+    /// Nil when the watcher can't tell when the dialog closes: then its window stays open.
+    var key: DialogKey? = nil
 }
 
 /// How the dialog was tied to the request that carries its reason text.
@@ -365,6 +402,9 @@ enum ReasonMatch: Equatable { case requestID, pid, nothing }
 
 enum Finding: Equatable {
     case dialog(Dialog)
+    /// The dialog reported earlier is no longer on screen: you answered it, or the program
+    /// withdrew it. `timestamp` is when it closed.
+    case closed(Dialog, timestamp: String)
     /// An interactive request with a reason or other text that no dialog followed.
     case unanswered(Request, timestamp: String)
     /// Something the watcher doesn't understand. Problems with the same key get a
@@ -391,11 +431,22 @@ final class Correlator {
     /// The securityd threads that just logged a keychain prompt, readable or not. The
     /// SecurityAgent query that follows on the same thread shows that prompt.
     private var keychainPrompts: [UInt64?: Date] = [:]
+    /// The dialogs reported and not yet closed, whose closing the watcher can see.
+    private var openDialogs: [DialogKey: Dialog] = [:]
+    /// The SecurityAgent query showing each open keychain dialog, by its securityd thread.
+    private var promptQueries: [UInt64: String] = [:]
 
     func handle(_ event: LogEvent, at now: Date) -> [Finding] {
         var findings = expire(at: now)
         if let problem = checkFormat(event.format) { findings.append(problem) }
-        if isKeychainPrompt(event.message) { keychainPrompts[event.thread] = now }
+        if isKeychainPrompt(event.message) {
+            keychainPrompts[event.thread] = now
+            if let thread = event.thread {
+                // The thread has moved on to another prompt: what it tracked before is stale.
+                openDialogs[.securitydThread(thread)] = nil
+                promptQueries[thread] = nil
+            }
+        }
         guard let message = parseMessage(event.message) else {
             if event.message.hasPrefix("showing UI:") {
                 findings.append(.problem(key: nil, text: """
@@ -427,7 +478,8 @@ final class Correlator {
         case .name(let pid, let name):
             names[pid] = (name, now)
         case .showingUI(let id, let pid):
-            var dialog = Dialog(timestamp: event.timestamp, pid: pid, name: nil, reason: nil, matchedBy: .nothing)
+            var dialog = Dialog(timestamp: event.timestamp, pid: pid, name: nil, reason: nil, matchedBy: .nothing,
+                                key: id.map(DialogKey.request))
             if let name = names[pid], now.timeIntervalSince(name.seen) < 30 { dialog.name = name.name }
             if let id, requests[id] != nil {
                 requests[id]!.shown = true
@@ -438,19 +490,40 @@ final class Correlator {
                 dialog.reason = latest.request.reason
                 dialog.matchedBy = .pid
             }
-            findings.append(.dialog(dialog))
+            findings.append(open(dialog))
+        case .uiCompleted(let id):
+            findings += close(.request(id), at: event.timestamp)
         case .keychainPrompt(let pid, let path):
-            findings.append(.dialog(Dialog(
-                timestamp: event.timestamp, pid: pid, name: path, reason: nil, matchedBy: .nothing, kind: .keychain)))
-        case .agentQuery:
+            findings.append(open(Dialog(
+                timestamp: event.timestamp, pid: pid, name: path, reason: nil, matchedBy: .nothing, kind: .keychain,
+                key: event.thread.map(DialogKey.securitydThread))))
+        case .agentQuery(let query):
             if keychainPrompts.removeValue(forKey: event.thread) == nil {
                 findings.append(.problem(key: nil, text: """
                     securityd is having SecurityAgent show a dialog that is not a keychain access prompt the watcher knows, such as a request to unlock a keychain. The watcher can't tell which process asked.
                     If a keychain or password dialog is on screen now and no window names the process that asked, deny or cancel it.
                     """))
+            } else if let thread = event.thread, openDialogs[.securitydThread(thread)] != nil {
+                promptQueries[thread] = query
+            }
+        case .agentQueryEnded(let query):
+            // Only the query that showed the prompt, ending on the thread that logged both.
+            if let thread = event.thread, promptQueries[thread] == query {
+                promptQueries[thread] = nil
+                findings += close(.securitydThread(thread), at: event.timestamp)
             }
         }
         return findings
+    }
+
+    private func open(_ dialog: Dialog) -> Finding {
+        if let key = dialog.key { openDialogs[key] = dialog }
+        return .dialog(dialog)
+    }
+
+    private func close(_ key: DialogKey, at timestamp: String) -> [Finding] {
+        guard let dialog = openDialogs.removeValue(forKey: key) else { return [] }
+        return [.closed(dialog, timestamp: timestamp)]
     }
 
     /// Reports requests with a reason text whose dialog never came, and forgets old state.
@@ -938,6 +1011,8 @@ struct Line: Equatable {
 struct Report: Equatable {
     var title: String
     var lines: [Line]
+    /// The dialog this report is about: its window closes when the dialog does.
+    var dialog: DialogKey? = nil
 }
 
 /// Text as the watcher shows it: characters that could hide, rewrite or reorder what
@@ -1002,8 +1077,7 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     let caller = chain.entries.first { $0.pid == dialog.pid }
     let assessment = assess(code: caller?.code, signature: caller?.signature, chain: chain,
                             approvals: approved.approvals, agents: agents)
-    let what = dialog.kind == .keychain ? "Keychain access dialog" : "Touch ID / password dialog"
-    var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  \(what) for pid \(dialog.pid)", .title)]
+    var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  \(dialog.kind.name) for pid \(dialog.pid)", .title)]
     if dialog.kind == .keychain {
         lines.append(Line("Program path:    \(quoted(dialog.name))  (from securityd; the dialog names the program after it)", .field))
     } else if dialog.ownDialog {
@@ -1055,7 +1129,15 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     let fileName = { (path: String) in (path as NSString).lastPathComponent }
     let name = (dialog.kind == .keychain ? dialog.name.map(fileName) : dialog.name) ?? caller?.executable.map(fileName) ?? "?"
     let kind = dialog.kind == .keychain ? "Keychain dialog" : "Touch ID dialog"
-    return Report(title: "\(alarm)\(kind): \(visible(name)) (pid \(dialog.pid))", lines: lines)
+    return Report(title: "\(alarm)\(kind): \(visible(name)) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
+}
+
+/// One line for the log file: the dialog has closed. The time it was shown ties the line to
+/// the dialog's own report.
+func closedReport(_ dialog: Dialog, timestamp: String) -> Report {
+    Report(title: "", lines: [Line(
+        "\(clockTime(fromLog: timestamp))  \(dialog.kind.name) for pid \(dialog.pid) closed (shown at \(clockTime(fromLog: dialog.timestamp)))",
+        .title)])
 }
 
 let loginwindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
@@ -1139,11 +1221,14 @@ func plainText(_ report: Report) -> String {
 final class Watcher {
     /// Shows a report: always in the log file, and in a window when the flag says so.
     typealias Deliver = (_ report: Report, _ window: Bool) -> Void
+    /// Closes the windows of a dialog that is no longer on screen.
+    typealias Dismiss = (_ dialog: DialogKey) -> Void
 
     private let queue = DispatchQueue(label: "touchid-watcher")
     private let correlator = Correlator()
     private let agents = builtInAgents()
     private let deliver: Deliver
+    private let dismiss: Dismiss
     private let processes = LiveProcesses()
     private var stream: Process?
     private var buffer = Data()
@@ -1151,8 +1236,9 @@ final class Watcher {
     private var shownProblems: Set<String> = []
     private var timer: DispatchSourceTimer?
 
-    init(deliver: @escaping Deliver) {
+    init(deliver: @escaping Deliver, dismiss: @escaping Dismiss) {
         self.deliver = deliver
+        self.dismiss = dismiss
     }
 
     func start() {
@@ -1232,6 +1318,9 @@ final class Watcher {
             let chain = walkChain(from: dialog.pid, in: processes)
             deliver(dialogReport(dialog, chain: chain, approved: loadApprovals(), agents: agents),
                     !isLockScreen(dialog, chain: chain))
+        case .closed(let dialog, let timestamp):
+            deliver(closedReport(dialog, timestamp: timestamp), false)
+            if let key = dialog.key { dismiss(key) }
         case .unanswered(let request, let timestamp):
             let chain = walkChain(from: request.pid, in: processes)
             deliver(unansweredReport(request, timestamp: timestamp, chain: chain, agents: agents), true)
@@ -1259,16 +1348,19 @@ final class Watcher {
 // MARK: - Windows
 
 final class ReportPanel: NSPanel {
+    /// The dialog the window is about, if the watcher can see it close.
+    var dialog: DialogKey?
     override var canBecomeKey: Bool { true }
     override func cancelOperation(_ sender: Any?) { close() }
 }
 
 /// One window per report, at the top right of the screen with the mouse, away from the
-/// dialog in the middle. The windows never take focus from the dialog.
+/// dialog in the middle. The windows never take focus from the dialog. A dialog's window
+/// closes when the dialog does.
 final class Windows: NSObject, NSWindowDelegate {
     private static let width: CGFloat = 800
     private static let maxOpen = 8
-    private var panels: [NSPanel] = []
+    private var panels: [ReportPanel] = []
     private let exitWhenAllClosed: Bool
 
     init(exitWhenAllClosed: Bool = false) {
@@ -1313,6 +1405,7 @@ final class Windows: NSObject, NSWindowDelegate {
             styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
             backing: .buffered, defer: false)
         panel.title = report.title
+        panel.dialog = report.dialog
         panel.contentView = scroll
         panel.level = .floating
         panel.isFloatingPanel = true
@@ -1325,6 +1418,10 @@ final class Windows: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
         panels.append(panel)
         while panels.count > Self.maxOpen { panels.removeFirst().close() }
+    }
+
+    func close(_ dialog: DialogKey) {
+        for panel in panels where panel.dialog == dialog { panel.close() }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -1408,7 +1505,7 @@ enum Main {
             return
         }
 
-        let watcher = Watcher(deliver: deliver)
+        let watcher = Watcher(deliver: deliver, dismiss: { dialog in DispatchQueue.main.async { windows.close(dialog) } })
         if let problem = LiveProcesses().executable(getpid()).map({ protectionProblem($0) }) ?? "its path is unknown" {
             deliver(problemReport("""
                 Programs running as you could change this watcher: \(problem).
@@ -1444,6 +1541,8 @@ enum Main {
             switch finding {
             case .dialog(let dialog):
                 report = dialogReport(dialog, chain: chain, approved: approved, agents: agents)
+            case .closed(let dialog, let timestamp):
+                report = closedReport(dialog, timestamp: timestamp)
             case .unanswered(let request, let timestamp):
                 report = unansweredReport(request, timestamp: timestamp, chain: chain, agents: agents)
             case .problem(_, let text):
