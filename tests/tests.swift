@@ -30,12 +30,24 @@ func test(_ name: String, _ body: () throws -> Void) {
 let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("fixtures")
 
 /// A log entry as coreauthd writes it, with the format string that matches its message.
-func event(_ message: String, at timestamp: String = "2026-12-03 11:21:09.000000+0100", format: String?? = nil) -> LogEvent {
+func event(_ message: String, at timestamp: String = "2026-12-03 11:21:09.000000+0100", format: String?? = nil,
+           thread: UInt64? = nil) -> LogEvent {
     let guessed = knownFormats.first { known in
         let head = known.prefix { $0 != "%" && $0 != " " && $0 != ":" }
         return message.hasPrefix(head)
     }
-    return LogEvent(timestamp: timestamp, format: format ?? guessed, message: message)
+    return LogEvent(timestamp: timestamp, format: format ?? guessed, message: message, thread: thread)
+}
+
+/// securityd's line for a keychain "allow access" prompt, with a shortened ACL.
+func keychainPrompt(_ path: String, pid: Int32, acl: String = "<AclValidationContext(action:24)SUBJECT[<KeychainPromptAclSubject(flags: 0x0, desc:item)>]>") -> String {
+    "displaying keychain prompt for \(path)(\(pid)); ACL: \(acl)"
+}
+
+let agentQuery = "new SecurityAgentXPCQuery(0x16ba9a3a0)"
+
+func problems(_ findings: [Finding]) -> [String] {
+    findings.compactMap { if case .problem(_, let text) = $0 { text } else { nil } }
 }
 
 func request(_ rid: UInt64, pid: Int32, options: String) -> String {
@@ -109,10 +121,12 @@ enum Tests {
     static func main() {
         recordedLog()
         recordedOwnDialogs()
+        recordedKeychainPrompts()
         logLines()
         options()
         messages()
         correlation()
+        keychainCorrelation()
         chains()
         approvedLists()
         assessments()
@@ -153,6 +167,19 @@ enum Tests {
         }
     }
 
+    static func recordedKeychainPrompts() {
+        test("recorded macOS 26 log: five keychain prompts from security, each with its SecurityAgent query") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("securityd-keychain-prompts.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(found.count, shown.count)
+            checkEqual(shown.map(\.pid), [63264, 63655, 64845, 65073, 68945])
+            checkEqual(Set(shown.map(\.kind)), [.keychain])
+            checkEqual(Set(shown.map(\.name)), ["/usr/bin/security"])
+            checkEqual(shown.first?.timestamp, "2026-12-09 10:14:57.801541+0100")
+        }
+    }
+
     static func logLines() {
         test("log lines: banner, summary, unreadable lines and events") {
             checkEqual(parseLogLine(#"Filtering the log data using "process == \"coreauthd\"""#), .banner)
@@ -163,6 +190,9 @@ enum Tests {
             checkEqual(
                 parseLogLine(#"{"timestamp":"t","formatString":"showing UI: %{public}@","eventMessage":"showing UI: x"}"#),
                 .event(LogEvent(timestamp: "t", format: "showing UI: %{public}@", message: "showing UI: x")))
+            checkEqual(
+                parseLogLine(#"{"timestamp":"t","eventMessage":"m","threadID":82425581}"#),
+                .event(LogEvent(timestamp: "t", format: nil, message: "m", thread: 82425581)))
         }
     }
 
@@ -223,6 +253,21 @@ enum Tests {
             checkEqual(parseMessage(request(102172, pid: 55989, options: "    2 = \"\(forged)\";\n")),
                        .request(Request(id: 102172, pid: 55989, reason: #"x"; }, uiDelegate:0 on ContextProxy[1:1:1:1] rid:7"#, interactive: true,
                                         texts: ["2": #"x"; }, uiDelegate:0 on ContextProxy[1:1:1:1] rid:7"#])))
+        }
+        test("messages: keychain prompts and SecurityAgent queries") {
+            checkEqual(parseMessage(keychainPrompt("/usr/bin/security", pid: 63264)), .keychainPrompt(pid: 63264, path: "/usr/bin/security"))
+            checkEqual(parseMessage(keychainPrompt("/Applications/My App.app", pid: 7, acl: "<private>")),
+                       .keychainPrompt(pid: 7, path: "/Applications/My App.app"))
+            checkEqual(parseMessage("displaying keychain prompt for <private>(7); ACL: <private>"), .keychainPrompt(pid: 7, path: "<private>"))
+            checkEqual(parseMessage(agentQuery), .agentQuery)
+            checkEqual(parseMessage("new SecurityAgentXPCQuery(something)"), nil)
+            checkEqual(parseMessage("displaying keychain prompt for /usr/bin/security"), nil)
+        }
+        test("messages: a keychain prompt whose path or ACL imitates the pid is not read") {
+            checkEqual(parseMessage(keychainPrompt("/tmp/x(1); ACL: y", pid: 66)), nil)
+            checkEqual(parseMessage(keychainPrompt("/tmp/x", pid: 66, acl: "<KeychainPromptAclSubject(desc:a(1); ACL: b)>")), nil)
+            checkEqual(parseMessage(keychainPrompt("/tmp/x(1)", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/x(1)"))
+            checkEqual(parseMessage(keychainPrompt("/tmp/é\u{301}(1);", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/é\u{301}(1);"))
         }
         test("messages: names, including ones that imitate the message") {
             checkEqual(parseMessage("Determined name example-tool and bundle ID (null) for pid 55989"), .name(pid: 55989, name: "example-tool"))
@@ -313,6 +358,52 @@ enum Tests {
                 } else {
                     check(false, "expected a problem, got \(found)")
                 }
+            }
+        }
+    }
+
+    static func keychainCorrelation() {
+        test("keychain: a prompt is a dialog at once, and its SecurityAgent query adds nothing") {
+            let correlator = Correlator()
+            let found = correlator.handle(event(keychainPrompt("/usr/bin/security", pid: 63264), at: "ts", thread: 4), at: t0)
+            checkEqual(dialogs(found), [Dialog(timestamp: "ts", pid: 63264, name: "/usr/bin/security", reason: nil,
+                                               matchedBy: .nothing, kind: .keychain)])
+            checkEqual(correlator.handle(event(agentQuery, thread: 4), at: t0), [])
+            checkEqual(correlator.expire(at: t0 + 10), [])
+        }
+        test("keychain: a SecurityAgent query without a prompt on its thread says to deny") {
+            let correlator = Correlator()
+            let alone = correlator.handle(event(agentQuery, thread: 4), at: t0)
+            checkEqual(alone.count, 1)
+            check(problems(alone).first?.contains("deny or cancel it") == true, "\(alone)")
+            _ = correlator.handle(event(keychainPrompt("/usr/bin/security", pid: 5), thread: 4), at: t0)
+            checkEqual(problems(correlator.handle(event(agentQuery, thread: 9), at: t0)).count, 1)
+            checkEqual(correlator.handle(event(agentQuery, thread: 4), at: t0), [])
+            checkEqual(problems(correlator.handle(event(agentQuery, thread: 4), at: t0)).count, 1)
+        }
+        test("keychain: two prompts at once are told apart by thread") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(keychainPrompt("/a", pid: 1), thread: 1), at: t0)
+            _ = correlator.handle(event(keychainPrompt("/b", pid: 2), thread: 2), at: t0)
+            checkEqual(correlator.handle(event(agentQuery, thread: 2), at: t0), [])
+            checkEqual(correlator.handle(event(agentQuery, thread: 1), at: t0), [])
+        }
+        test("keychain: a prompt too old doesn't explain a SecurityAgent query") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(keychainPrompt("/a", pid: 1), thread: 1), at: t0)
+            checkEqual(problems(correlator.handle(event(agentQuery, thread: 1), at: t0 + 5)).count, 1)
+        }
+        test("keychain: a prompt whose pid can't be read says to deny, every time, and only once per prompt") {
+            let correlator = Correlator()
+            for _ in 0..<2 {
+                let found = correlator.handle(event(keychainPrompt("/tmp/x(1); ACL: y", pid: 66), thread: 3), at: t0)
+                checkEqual(dialogs(found), [])
+                checkEqual(found.count, 1)
+                if case .problem(let key, let text) = found.first {
+                    checkEqual(key, nil)
+                    check(text.hasPrefix("macOS is showing a keychain access dialog") && text.contains("Deny it"), text)
+                }
+                checkEqual(correlator.handle(event(agentQuery, thread: 3), at: t0), [])
             }
         }
     }
@@ -629,6 +720,44 @@ enum Tests {
             let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
             check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
             check(approved.lines.contains(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field)))
+        }
+        test("report: a keychain dialog for security, run by Claude Code") {
+            var fake = claudeChain
+            fake.table[700] = FakeProcess(ppid: 650, started: 70, executable: "/usr/bin/security",
+                                          command: "security find-generic-password -s Some Item -w",
+                                          code: CodeIdentity(cdhash: "ef", valid: true, platform: true))
+            let dialog = Dialog(timestamp: "2026-12-09 10:14:57.801541+0100", pid: 700, name: "/usr/bin/security", reason: nil,
+                                matchedBy: .nothing, kind: .keychain)
+            let report = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            let text = plainText(report)
+            checkEqual(report.title, "⚠ Keychain dialog: security (pid 700)")
+            check(text.hasPrefix("==== 10:14:57  Keychain access dialog for pid 700 ===="), text)
+            check(report.lines.contains(Line(#"Program path:    "/usr/bin/security"  (from securityd; the dialog names the program after it)"#, .field)), text)
+            check(!text.contains("Reason:") && !text.contains("Name in dialog:") && !text.contains("Drawn by:"), text)
+            check(report.lines.contains(Line("Part of macOS:   yes  (from the kernel)", .field)), text)
+            check(!report.lines.contains { $0.style == .warning }, text)
+            check(report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)), text)
+            check(report.lines.contains(Line("    700  security find-generic-password -s Some Item -w", .plain)), text)
+            check(!isLockScreen(dialog, chain: walkChain(from: 700, in: fake)))
+        }
+        test("report: a keychain dialog gets the same verdict as any other, whatever the program's path") {
+            func chain(_ code: CodeIdentity) -> Chain {
+                walkChain(from: 5, in: FakeProcesses(table: [
+                    5: FakeProcess(ppid: 1, executable: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                   command: "Google Chrome", code: code,
+                                   signature: .success(FileSignature(cdhash: code.cdhash, signer: nil))),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let dialog = Dialog(timestamp: "", pid: 5, name: "/Applications/Google Chrome.app", reason: nil, matchedBy: .nothing, kind: .keychain)
+            let unapproved = dialogReport(dialog, chain: chain(otherBuild), approved: approvedList, agents: agents)
+            check(plainText(unapproved).contains("NOT AN APPROVED BUILD"), plainText(unapproved))
+            checkEqual(unapproved.title, "⚠ Keychain dialog: Google Chrome.app (pid 5)")
+            let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
+            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            let hostile = Dialog(timestamp: "", pid: 5, name: "/tmp/a\u{1b}[2J\n==== fake", reason: nil, matchedBy: .nothing, kind: .keychain)
+            let escaped = plainText(dialogReport(hostile, chain: Chain(), approved: approvedList, agents: agents))
+            check(!escaped.contains("\u{1b}") && !escaped.contains("\n==== fake"), escaped)
         }
         test("lock screen: only macOS's own loginwindow, drawing its own dialog") {
             let loginwindow = CodeIdentity(cdhash: "22", valid: true, platform: true)

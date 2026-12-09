@@ -1,10 +1,11 @@
-// touchid-watcher: each time macOS shows a Touch ID or password dialog, opens a window
-// showing which process asked for it and the chain of processes that started it, so you
-// can judge whether to approve. It only shows evidence: it never approves or denies.
+// touchid-watcher: each time macOS shows a Touch ID, password or keychain access dialog,
+// opens a window showing which process asked for it and the chain of processes that
+// started it, so you can judge whether to approve. It only shows evidence: it never
+// approves or denies.
 //
-// It reads coreauthd's log messages, which Apple doesn't document and may change in any
-// macOS update. When it meets one it doesn't understand, it says so in a window instead
-// of going quiet.
+// It reads coreauthd's and securityd's log messages, which Apple doesn't document and may
+// change in any macOS update. When it meets one it doesn't understand, it says so in a
+// window instead of going quiet.
 //
 // What it trusts lives where a program running as you can't change it: the kernel's facts
 // about each process, this binary and the list of approved builds, owned by root, and
@@ -19,14 +20,24 @@ import Security
 /// bare `sudo touchid-watcher` may find a lookalike earlier in your PATH.
 let installedPath = "/usr/local/bin/touchid-watcher"
 
-// MARK: - coreauthd's log
+// MARK: - The log
 
-/// Selects coreauthd's messages about requests, dialog names and dialogs shown.
+/// Selects coreauthd's messages about requests, dialog names and dialogs shown, and
+/// securityd's about the dialogs it has SecurityAgent show: the keychain's "allow access"
+/// prompt, and any dialog at all. Apple's logging profile for com.apple.securityd makes its
+/// messages public, so the program's path is readable too.
 let logPredicate = """
-    process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
+    (process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
     eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR \
-    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name")
+    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name")) OR \
+    (process == "securityd" AND subsystem == "com.apple.securityd" AND (\
+    eventMessage BEGINSWITH "\(keychainPromptPrefix)" OR eventMessage BEGINSWITH "\(agentQueryPrefix)"))
     """
+
+/// securityd is about to have SecurityAgent ask whether a program may use a keychain item.
+let keychainPromptPrefix = "displaying keychain prompt for "
+/// securityd contacts SecurityAgent to show a dialog, whichever it is.
+let agentQueryPrefix = "new SecurityAgentXPCQuery("
 
 /// The format strings of the messages the watcher understands, as macOS 26 logs them.
 /// Each log entry carries its format string, so a new one means macOS changed.
@@ -35,6 +46,8 @@ let knownFormats: Set<String> = [
     "evaluatePolicy:%d options:%{public}@, uiDelegate:%d on %{public}@ rid:%u",
     "Determined name %{public}@ and bundle ID %{public}@ for pid %d",
     "showing UI: %{public}@",
+    "displaying keychain prompt for %s(%d); ACL: %@",
+    "new SecurityAgentXPCQuery(%p)",
 ]
 
 /// LocalAuthentication's option keys, as they appear in a request's options.
@@ -50,6 +63,8 @@ struct LogEvent: Equatable {
     var timestamp: String
     var format: String?
     var message: String
+    /// The thread that logged it. securityd handles each request on one thread, start to end.
+    var thread: UInt64? = nil
 }
 
 enum LogLine: Equatable {
@@ -74,7 +89,8 @@ func parseLogLine(_ line: String) -> LogLine {
     return .event(LogEvent(
         timestamp: object["timestamp"] as? String ?? "",
         format: object["formatString"] as? String,
-        message: message))
+        message: message,
+        thread: (object["threadID"] as? NSNumber)?.uint64Value))
 }
 
 private let logDateFormatter: DateFormatter = {
@@ -112,6 +128,11 @@ enum Message: Equatable {
     case name(pid: Int32, name: String)
     /// A dialog is on screen. Its ID starts with the id of the request it is for.
     case showingUI(requestID: UInt64?, pid: Int32)
+    /// securityd is having SecurityAgent ask whether the process may use a keychain item.
+    /// `path` is securityd's path for the process's code; the dialog names it after it.
+    case keychainPrompt(pid: Int32, path: String)
+    /// securityd is contacting SecurityAgent to show a dialog, whichever it is.
+    case agentQuery
 }
 
 private func regex(_ pattern: String, _ options: NSRegularExpression.Options = []) -> NSRegularExpression {
@@ -136,9 +157,30 @@ private let namePattern = regex(
     #"^Determined name (.*) and bundle ID (.*) for pid (\d+)$"#, .dotMatchesLineSeparators)
 private let showingIDPattern = regex(#"^showing UI: <\w+ ID:(\d+)-"#)
 private let showingPIDPattern = regex(#"[<,\s]pid: (\d+)\s*[,>]"#)
+private let keychainPIDPattern = regex(#"\((\d+)\); ACL: "#)
+private let agentQueryPattern = regex(#"^new SecurityAgentXPCQuery\(0x[0-9a-fA-F]+\)$"#)
+
+/// The pid and path in "displaying keychain prompt for %s(%d); ACL: %@". Both the path and
+/// the ACL (whose descriptions the item's creator wrote) can hold any text, so the message
+/// counts only when "(pid); ACL: " occurs in it once.
+private func parseKeychainPrompt(_ text: String) -> Message? {
+    let string = text as NSString
+    let start = keychainPromptPrefix.utf16.count
+    let matches = keychainPIDPattern.matches(in: text, range: NSRange(location: start, length: string.length - start))
+    guard matches.count == 1, let match = matches.first,
+          let pid = Int32(string.substring(with: match.range(at: 1)))
+    else { return nil }
+    let path = string.substring(with: NSRange(location: start, length: match.range.location - start))
+    return .keychainPrompt(pid: pid, path: path)
+}
+
+/// Compares code units, not characters: what follows the prefix can't merge into it.
+func isKeychainPrompt(_ text: String) -> Bool { text.utf8.starts(with: keychainPromptPrefix.utf8) }
 
 /// The message's meaning, or nil when the watcher can't read it.
 func parseMessage(_ text: String) -> Message? {
+    if isKeychainPrompt(text) { return parseKeychainPrompt(text) }
+    if text.hasPrefix(agentQueryPrefix) { return firstMatch(agentQueryPattern, in: text) != nil ? .agentQuery : nil }
     if text.hasPrefix("showing UI:") {
         guard let pid = firstMatch(showingPIDPattern, in: text).flatMap({ Int32($0[0]) }) else { return nil }
         let id = firstMatch(showingIDPattern, in: text).flatMap { UInt64($0[0]) }
@@ -294,9 +336,20 @@ struct PlistScanner {
 
 // MARK: - Tying messages to dialogs
 
+/// Which part of macOS shows a dialog.
+enum DialogKind: Equatable {
+    /// coreauthd: Touch ID or your password, for LocalAuthentication.
+    case touchID
+    /// SecurityAgent, for securityd: whether a program may use an item in a keychain kept in
+    /// a file, such as the login keychain (the "allow access" prompt).
+    case keychain
+}
+
 struct Dialog: Equatable {
     var timestamp: String
     var pid: Int32
+    /// The name the dialog shows. For a keychain dialog, securityd's path for the program,
+    /// which the dialog names it after.
     var name: String?
     var reason: String?
     var matchedBy: ReasonMatch
@@ -304,6 +357,7 @@ struct Dialog: Equatable {
     var ownDialog = false
     /// The texts the program sent with its request; see `Request.texts`.
     var texts: [String: String] = [:]
+    var kind = DialogKind.touchID
 }
 
 /// How the dialog was tied to the request that carries its reason text.
@@ -318,7 +372,8 @@ enum Finding: Equatable {
     case problem(key: String?, text: String)
 }
 
-/// Follows coreauthd's messages and reports each dialog with its reason text and name.
+/// Follows coreauthd's and securityd's messages and reports each dialog, with its reason
+/// text and name when coreauthd logs them.
 final class Correlator {
     /// How long a request with a text may wait for its "showing UI" line.
     static let dialogDeadline: TimeInterval = 3
@@ -333,20 +388,29 @@ final class Correlator {
     private var requests: [UInt64: Pending] = [:]
     private var names: [Int32: (name: String, seen: Date)] = [:]
     private var formatsReported: Set<String> = []
+    /// The securityd threads that just logged a keychain prompt, readable or not. The
+    /// SecurityAgent query that follows on the same thread shows that prompt.
+    private var keychainPrompts: [UInt64?: Date] = [:]
 
     func handle(_ event: LogEvent, at now: Date) -> [Finding] {
         var findings = expire(at: now)
         if let problem = checkFormat(event.format) { findings.append(problem) }
+        if isKeychainPrompt(event.message) { keychainPrompts[event.thread] = now }
         guard let message = parseMessage(event.message) else {
             if event.message.hasPrefix("showing UI:") {
                 findings.append(.problem(key: nil, text: """
                     macOS showed a Touch ID or password dialog, but the watcher couldn't read which process asked for it. Deny it.
                     \(event.message)
                     """))
+            } else if isKeychainPrompt(event.message) {
+                findings.append(.problem(key: nil, text: """
+                    macOS is showing a keychain access dialog, but the watcher couldn't read which process asked for it. Deny it.
+                    \(event.message)
+                    """))
             } else {
                 findings.append(.problem(
                     key: "unreadable " + (event.format ?? String(event.message.prefix(24))),
-                    text: "The watcher couldn't read this coreauthd message, so it may miss reason texts or names:\n\(event.message)"))
+                    text: "The watcher couldn't read this message, so it may miss dialogs, reason texts or names:\n\(event.message)"))
             }
             return findings
         }
@@ -375,6 +439,16 @@ final class Correlator {
                 dialog.matchedBy = .pid
             }
             findings.append(.dialog(dialog))
+        case .keychainPrompt(let pid, let path):
+            findings.append(.dialog(Dialog(
+                timestamp: event.timestamp, pid: pid, name: path, reason: nil, matchedBy: .nothing, kind: .keychain)))
+        case .agentQuery:
+            if keychainPrompts.removeValue(forKey: event.thread) == nil {
+                findings.append(.problem(key: nil, text: """
+                    securityd is having SecurityAgent show a dialog that is not a keychain access prompt the watcher knows, such as a request to unlock a keychain. The watcher can't tell which process asked.
+                    If a keychain or password dialog is on screen now and no window names the process that asked, deny or cancel it.
+                    """))
+            }
         }
         return findings
     }
@@ -394,6 +468,7 @@ final class Correlator {
             }
         }
         names = names.filter { now.timeIntervalSince($0.value.seen) < 120 }
+        keychainPrompts = keychainPrompts.filter { now.timeIntervalSince($0.value) < Self.dialogDeadline }
         return findings
     }
 
@@ -403,7 +478,7 @@ final class Correlator {
         guard let format else {
             return .problem(key: "format missing", text: "Log entries no longer say which message format they use, so the watcher can't tell when macOS changes its messages.")
         }
-        return .problem(key: "format " + format, text: "coreauthd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
+        return .problem(key: "format " + format, text: "coreauthd or securityd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
     }
 }
 
@@ -927,8 +1002,11 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     let caller = chain.entries.first { $0.pid == dialog.pid }
     let assessment = assess(code: caller?.code, signature: caller?.signature, chain: chain,
                             approvals: approved.approvals, agents: agents)
-    var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  Touch ID / password dialog for pid \(dialog.pid)", .title)]
-    if dialog.ownDialog {
+    let what = dialog.kind == .keychain ? "Keychain access dialog" : "Touch ID / password dialog"
+    var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  \(what) for pid \(dialog.pid)", .title)]
+    if dialog.kind == .keychain {
+        lines.append(Line("Program path:    \(quoted(dialog.name))  (from securityd; the dialog names the program after it)", .field))
+    } else if dialog.ownDialog {
         lines.append(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field))
         lines += textLines(dialog.texts)
     } else {
@@ -974,8 +1052,10 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     lines.append(Line("Process chain (the program that asked first, then who started it):", .field))
     lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents)
     let alarm = assessment.unapproved || approved.problem != nil || !assessment.agents.isEmpty ? "⚠ " : ""
-    let name = dialog.name ?? caller?.executable.map { ($0 as NSString).lastPathComponent } ?? "?"
-    return Report(title: "\(alarm)Touch ID dialog: \(visible(name)) (pid \(dialog.pid))", lines: lines)
+    let fileName = { (path: String) in (path as NSString).lastPathComponent }
+    let name = (dialog.kind == .keychain ? dialog.name.map(fileName) : dialog.name) ?? caller?.executable.map(fileName) ?? "?"
+    let kind = dialog.kind == .keychain ? "Keychain dialog" : "Touch ID dialog"
+    return Report(title: "\(alarm)\(kind): \(visible(name)) (pid \(dialog.pid))", lines: lines)
 }
 
 let loginwindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
@@ -1134,7 +1214,7 @@ final class Watcher {
                 let text = "Watching again. Dialogs shown between \(clockTime(stoppedAt)) and \(clockTime(Date())) were not seen."
                 deliver(problemReport(text, title: "touchid-watcher: watching again"), true)
             } else {
-                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID and password dialogs, pid \(getpid())", .title)]), false)
+                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID, password and keychain dialogs, pid \(getpid())", .title)]), false)
             }
         case .nothing:
             break
@@ -1337,7 +1417,7 @@ enum Main {
         }
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Watching for Touch ID and password dialogs")
+            reason: "Watching for Touch ID, password and keychain dialogs")
         let signals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
