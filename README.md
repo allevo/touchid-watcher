@@ -27,67 +27,44 @@ make e2e       # opens four real prompts; deny or cancel them
 The watcher starts at login and writes to `~/Library/Logs/touchid-watcher.log`. Run
 `make e2e` again after each macOS update.
 
-The window shows a red warning for programs you haven't approved. Programs that are part
-of macOS, come from the Mac App Store or are signed with a Developer ID never get it. For
-other programs, like a tool you compile yourself, approve each build:
-
-```sh
-make approve FILE=path/to/program
-```
-
-Each rebuild needs a new approval.
-
-The window also shows a red warning when the chain can't show who started a program that
-isn't part of macOS or signed with a Developer ID or Mac App Store certificate: launchd
-started it, or one of its parents exited before the watcher saw it run. Approving the
-build doesn't remove this warning.
-
 `make status` shows if the watcher is running. `make uninstall` removes it and keeps the
 log and the list of approved builds.
 
+## Approve a build
+
+The window shows a red NOT AN APPROVED BUILD warning when the program that asked isn't
+part of macOS, doesn't come from the Mac App Store and isn't signed with a Developer ID.
+A tool you compile yourself gets it. To approve one build:
+
+```sh
+make approve FILE=path/to/program                          # uses sudo
+make approved                                              # lists the approved builds
+sudo /usr/local/bin/touchid-watcher remove path/to/program # withdraws an approval
+```
+
+An approval records the code hash of the file, not its path, so each rebuild needs a new
+approval. Approving a new build replaces the approval of the old build at the same path.
+Root owns the list, `/Library/Application Support/touchid-watcher/approved.json`, so a
+program running as you can't approve itself.
+
+Sign the build with the hardened runtime. Without the hardened
+runtime, a program running as you can run its own code inside your approved build with
+`DYLD_INSERT_LIBRARIES`, and that code's prompts get no red warning:
+
+```sh
+codesign --force --sign - --options runtime path/to/program
+```
+
+Approving doesn't remove the red warning for a chain that can't show who started the
+program.
+
 ## Limits
 
-- The watcher reads log messages that Apple doesn't document, and a macOS update can
-  change them.
-  Example: after an update, a Touch ID prompt opens with no window.
-- Any program running as your user can kill the watcher or open a fake window that looks
-  like its own.
-  Example: an agent runs `pkill touchid-watcher` and then asks for Touch ID.
 - The watcher only sees Touch ID, keychain and administrator password prompts from macOS.
   Example: `sudo` asking for your password in the terminal gets no window.
-- Programs signed with a Developer ID never get the red warning, and anyone can buy a
-  Developer ID.
+- Programs signed with a Developer ID never get the red warning, even if Apple revoked the
+  certificate, and anyone can buy a Developer ID.
   Example: an agent runs its own script with the signed Python from python.org.
-- The watcher doesn't check if a certificate was revoked.
-  Example: a Developer ID that Apple revoked still appears in `Signed by`.
-- Approving a build doesn't limit who can run it.
-  Example: an agent runs your approved `my-tool` and gets no red warning.
-- Without the hardened runtime, other code can be loaded into an approved build.
-  Example: `DYLD_INSERT_LIBRARIES=evil.dylib ./my-tool` runs with the approved hash.
-- `make install` installs the code in this folder as it is when you run it.
-  Example: if an agent edited `touchid-watcher.swift`, you install the edited version.
-- The watcher shows a parent that exited only if it saw that parent run.
-  Example: `nohup my-tool &` run before the watcher started or restarted shows a chain that
-  stops at launchd.
-- The chain can't show who asked launchd to start a program.
-  Example: an agent runs `open MyApp.app`, and launchd is the only parent shown.
-- When the chain can't show who started a program that is part of macOS or signed, the
-  window shows only a note.
-  Example: an agent runs `open` on an app signed with a Developer ID, and the window shows
-  no warning.
-- A program can ask another program to run a command for it.
+- The chain shows who started a program, not who asked it to.
   Example: an agent uses AppleScript to make Terminal run a command, and the chain looks
   like you typed it.
-- The orange agent highlight only recognizes Claude Code installed in
-  `~/.local/share/claude/versions/`.
-  Example: an agent started with `node` is not highlighted.
-- Some programs draw their own Touch ID prompt, and the watcher can't see what it says.
-  Example: for System Settings, the window shows the texts sent to macOS, which may differ
-  from the ones on screen.
-- Universal programs running under Rosetta get the red warning even when they are signed.
-  Example: a signed app opened with "Open using Rosetta" shows `Signed by: unknown`.
-- The chain is read one process at a time, so it can be wrong if a process exits during
-  the read.
-  Example: a parent exits and another program reuses its PID.
-- The log file is never rotated.
-  Example: it grows by about 1 KB per prompt.
