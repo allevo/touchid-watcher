@@ -1,11 +1,11 @@
-// touchid-watcher: each time macOS shows a Touch ID, password or keychain access dialog,
-// opens a window showing which process asked for it and the chain of processes that
-// started it, so you can judge whether to approve. It only shows evidence: it never
-// approves or denies.
+// touchid-watcher: each time macOS shows a Touch ID, password, keychain access or
+// authorization dialog, opens a window showing which process asked for it and the chain of
+// processes that started it, so you can judge whether to approve. It only shows evidence:
+// it never approves or denies.
 //
-// It reads coreauthd's and securityd's log messages, which Apple doesn't document and may
-// change in any macOS update. When it meets one it doesn't understand, it says so in a
-// window instead of going quiet.
+// It reads coreauthd's, securityd's and authd's log messages, which Apple doesn't document
+// and may change in any macOS update. When it meets one it doesn't understand, it says so
+// in a window instead of going quiet.
 //
 // What it trusts lives where a program running as you can't change it: the kernel's facts
 // about each process, this binary and the list of approved builds, owned by root, and
@@ -22,19 +22,30 @@ let installedPath = "/usr/local/bin/touchid-watcher"
 
 // MARK: - The log
 
-/// Selects coreauthd's messages about requests, dialog names and dialogs shown and closed,
-/// and securityd's about the dialogs it has SecurityAgent show and close: the keychain's
-/// "allow access" prompt, and any dialog at all. Apple's logging profile for
-/// com.apple.securityd makes its messages public, so the program's path is readable too.
+/// Selects coreauthd's messages about requests, dialog names and dialogs shown and closed;
+/// securityd's about the dialogs it has SecurityAgent show and close: the keychain's
+/// "allow access" prompt, and any dialog at all; and authd's about the authorization
+/// requests it receives, the dialogs it has SecurityAgent show for them, and their end.
+/// Apple's logging profiles for com.apple.securityd and com.apple.Authorization make these
+/// messages public, so the programs' paths are readable too.
 let logPredicate = """
     (process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
-    eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR \
-    eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name" OR \
+    eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL:" OR \
+    eventMessage BEGINSWITH "evaluatePolicy:" OR eventMessage BEGINSWITH "Determined name" OR \
     eventMessage BEGINSWITH "\(uiCompletedPrefix)")) OR \
     (process == "securityd" AND subsystem == "com.apple.securityd" AND (\
     eventMessage BEGINSWITH "\(keychainPromptPrefix)" OR eventMessage BEGINSWITH "\(agentQueryPrefix)" OR \
-    (eventMessage BEGINSWITH "\(agentQueryEndPrefix)" AND eventMessage ENDSWITH "\(agentQueryEndSuffix)")))
+    (eventMessage BEGINSWITH "\(agentQueryEndPrefix)" AND eventMessage ENDSWITH "\(agentQueryEndSuffix)"))) OR \
+    (process == "authd" AND subsystem == "com.apple.Authorization" AND (\
+    eventMessage BEGINSWITH "\(authorizationRequestPrefix)" OR \
+    (eventMessage BEGINSWITH "\(mechanismPrefix)" AND eventMessage CONTAINS "\(mechanismInfix)") OR \
+    eventMessage BEGINSWITH "\(authorizedPrefix)" OR eventMessage BEGINSWITH "\(notAuthorizedPrefix)" OR \
+    eventMessage BEGINSWITH "\(evaluationFailedPrefix)"))
     """
+
+/// The log level `log stream` must show: authd names the process that asked for an
+/// authorization only at the info level, which macOS streams but doesn't keep on disk.
+let logLevel = "info"
 
 /// coreauthd's dialog for a request has closed: approved, denied, cancelled or withdrawn.
 let uiCompletedPrefix = "RemoteUI completed rid:"
@@ -45,6 +56,16 @@ let agentQueryPrefix = "new SecurityAgentXPCQuery("
 /// securityd is done with a SecurityAgent query: its dialog has closed.
 let agentQueryEndPrefix = "SecurityAgentXPCQuery("
 let agentQueryEndSuffix = ") dying"
+/// authd received a request for rights, from the process it names (info level).
+let authorizationRequestPrefix = "Process "
+/// authd runs one step of the request's evaluation. A step not marked ",privileged" runs in
+/// SecurityAgent, which shows the dialog.
+let mechanismPrefix = "engine "
+let mechanismInfix = ": running mechanism "
+/// authd is done with a right: granted, refused, or the dialog cancelled.
+let authorizedPrefix = "Succeeded authorizing right "
+let notAuthorizedPrefix = "Failed to authorize right "
+let evaluationFailedPrefix = "Evaluate cancelled or failed "
 
 /// The format strings of the messages the watcher understands, as macOS 26 logs them.
 /// Each log entry carries its format string, so a new one means macOS changed.
@@ -57,6 +78,12 @@ let knownFormats: Set<String> = [
     "displaying keychain prompt for %s(%d); ACL: %@",
     "new SecurityAgentXPCQuery(%p)",
     "SecurityAgentXPCQuery(%p) dying",
+    "Process %{public}s (PID %d) evaluates %ld rights with flags %08x (engine %llu, token %llu): %{public}@",
+    "engine %llu: running mechanism %{public}s (%li of %li)",
+    "Succeeded authorizing right '%{public}s' by client '%{public}s' [%d] for authorization created by '%{public}s' [%d] (%X,%d) (engine %llu)",
+    "Failed to authorize right '%{public}s' by client '%{public}s' [%d] for authorization created by '%{public}s' [%d] (%X,%d) (%i) (engine %llu)",
+    "Failed to authorize right '%{public}s' by client '%{public}s' [%d] for authorization created by '%{public}s' [%d] (%X,%d) (%d) (engine %llu)",
+    "Evaluate cancelled or failed %d (engine %llu)",
 ]
 
 /// LocalAuthentication's option keys, as they appear in a request's options.
@@ -147,6 +174,23 @@ enum Message: Equatable {
     case agentQuery(query: String)
     /// securityd is done with the SecurityAgent query at this address: its dialog has closed.
     case agentQueryEnded(query: String)
+    /// authd received a request for rights; `engine` numbers its evaluation.
+    case authorizationRequest(AuthorizationRequest)
+    /// authd runs a step of an evaluation. One that isn't privileged shows a dialog.
+    case mechanism(engine: UInt64, name: String)
+    /// authd is done with a right of this evaluation: its dialog, if any, has closed.
+    case authorizationEnded(engine: UInt64)
+}
+
+/// A request for rights that authd received (AuthorizationCopyRights).
+struct AuthorizationRequest: Equatable {
+    var engine: UInt64
+    /// The process that sent the request, as the kernel identifies it to authd.
+    var pid: Int32
+    /// authd's path for the process's code: its app bundle, or its executable.
+    var path: String
+    /// The rights asked for, named by the program. Nil when the list can't be read.
+    var rights: [String]?
 }
 
 private func regex(_ pattern: String, _ options: NSRegularExpression.Options = []) -> NSRegularExpression {
@@ -175,6 +219,36 @@ private let uiCompletedPattern = regex(#"^RemoteUI completed rid: (-?\d+)$"#)
 private let keychainPIDPattern = regex(#"\((\d+)\); ACL: "#)
 private let agentQueryPattern = regex(#"^new SecurityAgentXPCQuery\((0x[0-9a-fA-F]+)\)$"#)
 private let agentQueryEndPattern = regex(#"^SecurityAgentXPCQuery\((0x[0-9a-fA-F]+)\) dying$"#)
+private let authorizationRequestPattern = regex(
+    #" \(PID (\d+)\) evaluates \d+ rights with flags [0-9a-fA-F]+ \(engine (\d+), token \d+\): "#)
+// The mechanism's name comes from authd's rules, which only an administrator can change.
+private let mechanismPattern = regex(#"^engine (\d+): running mechanism (.+) \(\d+ of \d+\)$"#, .dotMatchesLineSeparators)
+// The right's name and the paths come first and can hold any text; the engine ends the line.
+private let authorizationEndPattern = regex(#"\(engine (\d+)\)$"#)
+private let evaluationFailedPattern = regex(#"^Evaluate cancelled or failed -?\d+ \(engine (\d+)\)$"#)
+
+/// "Process %s (PID %d) evaluates %ld rights with flags %08x (engine %llu, token %llu): %@".
+/// The path before and the rights after can hold any text the program chose, so the message
+/// counts only when the part between them occurs in it once.
+private func parseAuthorizationRequest(_ text: String) -> Message? {
+    let string = text as NSString
+    let start = authorizationRequestPrefix.utf16.count
+    let matches = authorizationRequestPattern.matches(in: text, range: NSRange(location: start, length: string.length - start))
+    guard matches.count == 1, let match = matches.first,
+          let pid = Int32(string.substring(with: match.range(at: 1))),
+          let engine = UInt64(string.substring(with: match.range(at: 2)))
+    else { return nil }
+    var scanner = PlistScanner(string.substring(from: match.range.location + match.range.length))
+    let rights = scanner.array().flatMap { scanner.isAtEnd() ? $0 : nil }
+    return .authorizationRequest(AuthorizationRequest(
+        engine: engine, pid: pid, path: string.substring(with: NSRange(location: start, length: match.range.location - start)),
+        rights: rights))
+}
+
+/// The engine that ends a "Succeeded authorizing right…" or "Failed to authorize right…" line.
+private func parseAuthorizationEnd(_ text: String) -> Message? {
+    firstMatch(authorizationEndPattern, in: text).flatMap { UInt64($0[0]) }.map { .authorizationEnded(engine: $0) }
+}
 
 /// The pid and path in "displaying keychain prompt for %s(%d); ACL: %@". Both the path and
 /// the ACL (whose descriptions the item's creator wrote) can hold any text, so the message
@@ -193,9 +267,22 @@ private func parseKeychainPrompt(_ text: String) -> Message? {
 /// Compares code units, not characters: what follows the prefix can't merge into it.
 func isKeychainPrompt(_ text: String) -> Bool { text.utf8.starts(with: keychainPromptPrefix.utf8) }
 
+/// authd's "engine N: running mechanism …" line, read or not.
+func isMechanism(_ text: String) -> Bool { text.hasPrefix(mechanismPrefix) && text.contains(mechanismInfix) }
+
 /// The message's meaning, or nil when the watcher can't read it.
 func parseMessage(_ text: String) -> Message? {
     if isKeychainPrompt(text) { return parseKeychainPrompt(text) }
+    if text.hasPrefix(authorizationRequestPrefix) { return parseAuthorizationRequest(text) }
+    if isMechanism(text) {
+        return firstMatch(mechanismPattern, in: text).flatMap { groups in
+            UInt64(groups[0]).map { .mechanism(engine: $0, name: groups[1]) }
+        }
+    }
+    if text.hasPrefix(authorizedPrefix) || text.hasPrefix(notAuthorizedPrefix) { return parseAuthorizationEnd(text) }
+    if text.hasPrefix(evaluationFailedPrefix) {
+        return firstMatch(evaluationFailedPattern, in: text).flatMap { UInt64($0[0]) }.map { .authorizationEnded(engine: $0) }
+    }
     if text.hasPrefix(agentQueryPrefix) { return firstMatch(agentQueryPattern, in: text).map { .agentQuery(query: $0[0]) } }
     if text.hasPrefix(agentQueryEndPrefix) {
         return firstMatch(agentQueryEndPattern, in: text).map { .agentQueryEnded(query: $0[0]) }
@@ -258,15 +345,38 @@ struct PlistScanner {
         }
     }
 
-    /// A quoted string, a nested collection kept as raw text, or a bare word.
-    private mutating func value() -> String? {
+    /// An array as NSArray prints it, keeping values as text: `(\n    "system.privilege.admin"\n)`.
+    mutating func array() -> [String]? {
+        guard take("(") else { return nil }
+        var result: [String] = []
+        skipSpace()
+        if take(")") { return result }
+        while true {
+            skipSpace()
+            guard let value = value(endingAt: "=;,)") else { return nil }
+            result.append(value)
+            skipSpace()
+            if take(")") { return result }
+            guard take(",") else { return nil }
+        }
+    }
+
+    /// Whether only white space is left.
+    mutating func isAtEnd() -> Bool {
+        skipSpace()
+        return index == chars.count
+    }
+
+    /// A quoted string, a nested collection kept as raw text, or a bare word, which ends at
+    /// white space or at one of `terminators`.
+    private mutating func value(endingAt terminators: String = "=;") -> String? {
         guard index < chars.count else { return nil }
         switch chars[index] {
         case "\"": return quoted()
         case "{", "(", "<": return nested()
         default:
             let start = index
-            while index < chars.count, !"=;".unicodeScalars.contains(chars[index]),
+            while index < chars.count, !terminators.unicodeScalars.contains(chars[index]),
                   !chars[index].properties.isWhitespace {
                 index += 1
             }
@@ -367,8 +477,26 @@ enum DialogKind: Equatable {
     /// SecurityAgent, for securityd: whether a program may use an item in a keychain kept in
     /// a file, such as the login keychain (the "allow access" prompt).
     case keychain
+    /// SecurityAgent, for authd: an administrator's password or Touch ID, to grant a program
+    /// rights such as running a command as root ("… wants to make changes").
+    case authorization
 
-    var name: String { self == .keychain ? "Keychain access dialog" : "Touch ID / password dialog" }
+    var name: String {
+        switch self {
+        case .touchID: "Touch ID / password dialog"
+        case .keychain: "Keychain access dialog"
+        case .authorization: "Authorization dialog"
+        }
+    }
+
+    /// The name in a window's title.
+    var shortName: String {
+        switch self {
+        case .touchID: "Touch ID dialog"
+        case .keychain: "Keychain dialog"
+        case .authorization: "Authorization dialog"
+        }
+    }
 }
 
 /// What ties a dialog to the message that says it closed.
@@ -378,13 +506,15 @@ enum DialogKey: Hashable {
     /// The securityd thread that logged the keychain prompt. It waits for the answer, so it
     /// handles no other request until the dialog closes.
     case securitydThread(UInt64)
+    /// authd's number for the evaluation of a request, which all its messages carry.
+    case authorizationEngine(UInt64)
 }
 
 struct Dialog: Equatable {
     var timestamp: String
     var pid: Int32
-    /// The name the dialog shows. For a keychain dialog, securityd's path for the program,
-    /// which the dialog names it after.
+    /// The name the dialog shows. For a keychain or authorization dialog, securityd's or
+    /// authd's path for the program, which the dialog names it after.
     var name: String?
     var reason: String?
     var matchedBy: ReasonMatch
@@ -395,6 +525,11 @@ struct Dialog: Equatable {
     var kind = DialogKind.touchID
     /// Nil when the watcher can't tell when the dialog closes: then its window stays open.
     var key: DialogKey? = nil
+    /// For an authorization dialog, the rights the program asked for; nil if unreadable.
+    var rights: [String]? = nil
+    /// For a Touch ID dialog, the authorization dialogs on screen when it came, or closed in
+    /// the seconds before. SecurityAgent asks for Touch ID for those on its own behalf.
+    var authorizationsOnScreen: [Dialog] = []
 }
 
 /// How the dialog was tied to the request that carries its reason text.
@@ -435,6 +570,13 @@ final class Correlator {
     private var openDialogs: [DialogKey: Dialog] = [:]
     /// The SecurityAgent query showing each open keychain dialog, by its securityd thread.
     private var promptQueries: [UInt64: String] = [:]
+    /// authd's requests by engine. Kept for an hour, not until their end: a request for
+    /// several rights can show a dialog for each.
+    private var authorizationRequests: [UInt64: (request: AuthorizationRequest, seen: Date)] = [:]
+    /// Engines that showed a dialog the watcher couldn't tie to a request, reported once each.
+    private var unexplainedEngines: [UInt64: Date] = [:]
+    /// Authorization dialogs that closed in the last seconds, with when.
+    private var closedAuthorizations: [(dialog: Dialog, closed: Date)] = []
 
     func handle(_ event: LogEvent, at now: Date) -> [Finding] {
         var findings = expire(at: now)
@@ -458,6 +600,11 @@ final class Correlator {
                     macOS is showing a keychain access dialog, but the watcher couldn't read which process asked for it. Deny it.
                     \(event.message)
                     """))
+            } else if isMechanism(event.message) {
+                findings.append(.problem(key: nil, text: """
+                    macOS may be showing an authorization dialog (an administrator's password or Touch ID), but the watcher couldn't read which process asked for it. Deny or cancel it.
+                    \(event.message)
+                    """))
             } else {
                 findings.append(.problem(
                     key: "unreadable " + (event.format ?? String(event.message.prefix(24))),
@@ -470,7 +617,8 @@ final class Correlator {
             // No "showing UI" line will follow: the request is the only sign of the dialog.
             findings.append(.dialog(Dialog(
                 timestamp: event.timestamp, pid: request.pid, name: nil, reason: request.reason,
-                matchedBy: .requestID, ownDialog: true, texts: request.texts)))
+                matchedBy: .requestID, ownDialog: true, texts: request.texts,
+                authorizationsOnScreen: authorizationsOnScreen())))
         case .request(let request):
             if request.interactive {
                 requests[request.id] = Pending(request: request, timestamp: event.timestamp, seen: now)
@@ -479,7 +627,7 @@ final class Correlator {
             names[pid] = (name, now)
         case .showingUI(let id, let pid):
             var dialog = Dialog(timestamp: event.timestamp, pid: pid, name: nil, reason: nil, matchedBy: .nothing,
-                                key: id.map(DialogKey.request))
+                                key: id.map(DialogKey.request), authorizationsOnScreen: authorizationsOnScreen())
             if let name = names[pid], now.timeIntervalSince(name.seen) < 30 { dialog.name = name.name }
             if let id, requests[id] != nil {
                 requests[id]!.shown = true
@@ -512,8 +660,35 @@ final class Correlator {
                 promptQueries[thread] = nil
                 findings += close(.securitydThread(thread), at: event.timestamp)
             }
+        case .authorizationRequest(let request):
+            authorizationRequests[request.engine] = (request, now)
+        case .mechanism(let engine, let name):
+            // A privileged mechanism runs in authorizationhost, as root, and shows nothing.
+            // One dialog per engine is enough: more mechanisms may run while it is shown.
+            guard !name.hasSuffix(",privileged"), openDialogs[.authorizationEngine(engine)] == nil else { break }
+            if let request = authorizationRequests[engine]?.request {
+                findings.append(open(Dialog(
+                    timestamp: event.timestamp, pid: request.pid, name: request.path, reason: nil, matchedBy: .nothing,
+                    kind: .authorization, key: .authorizationEngine(engine), rights: request.rights)))
+            } else if unexplainedEngines.updateValue(now, forKey: engine) == nil {
+                findings.append(.problem(key: nil, text: """
+                    macOS is showing an authorization dialog (an administrator's password or Touch ID), but the watcher couldn't tell which process asked for it. Deny or cancel it.
+                    \(event.message)
+                    """))
+            }
+        case .authorizationEnded(let engine):
+            let closing = close(.authorizationEngine(engine), at: event.timestamp)
+            for case .closed(let dialog, _) in closing { closedAuthorizations.append((dialog, now)) }
+            findings += closing
         }
         return findings
+    }
+
+    /// The authorization dialogs open now, or closed in the last seconds: log messages from
+    /// different processes may arrive a little out of order.
+    private func authorizationsOnScreen() -> [Dialog] {
+        openDialogs.values.filter { $0.kind == .authorization }.sorted { ($0.timestamp, $0.pid) < ($1.timestamp, $1.pid) }
+            + closedAuthorizations.map(\.dialog)
     }
 
     private func open(_ dialog: Dialog) -> Finding {
@@ -542,6 +717,9 @@ final class Correlator {
         }
         names = names.filter { now.timeIntervalSince($0.value.seen) < 120 }
         keychainPrompts = keychainPrompts.filter { now.timeIntervalSince($0.value) < Self.dialogDeadline }
+        authorizationRequests = authorizationRequests.filter { now.timeIntervalSince($0.value.seen) < 3600 }
+        unexplainedEngines = unexplainedEngines.filter { now.timeIntervalSince($0.value) < 3600 }
+        closedAuthorizations.removeAll { now.timeIntervalSince($0.closed) >= Self.dialogDeadline }
         return findings
     }
 
@@ -551,7 +729,7 @@ final class Correlator {
         guard let format else {
             return .problem(key: "format missing", text: "Log entries no longer say which message format they use, so the watcher can't tell when macOS changes its messages.")
         }
-        return .problem(key: "format " + format, text: "coreauthd or securityd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
+        return .problem(key: "format " + format, text: "coreauthd, securityd or authd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
     }
 }
 
@@ -1080,6 +1258,10 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  \(dialog.kind.name) for pid \(dialog.pid)", .title)]
     if dialog.kind == .keychain {
         lines.append(Line("Program path:    \(quoted(dialog.name))  (from securityd; the dialog names the program after it)", .field))
+    } else if dialog.kind == .authorization {
+        lines.append(Line("Program path:    \(quoted(dialog.name))  (from authd; the dialog names the program after it)", .field))
+        let rights = dialog.rights.map { $0.isEmpty ? "none" : $0.map(quoted).joined(separator: ", ") } ?? "unreadable"
+        lines.append(Line("Rights asked:    \(rights)  (named by the program that asked)", .field))
     } else if dialog.ownDialog {
         lines.append(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field))
         lines += textLines(dialog.texts)
@@ -1097,6 +1279,11 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     }
     lines.append(Line("", .plain))
     var verdict = false
+    let forAnother = isSecurityAgent(dialog, chain: chain)
+    if forAnother {
+        lines.append(Line("⚠ TOUCH ID FOR ANOTHER PROGRAM: SecurityAgent draws the dialogs of authd and securityd, and asks for Touch ID on their behalf. No authorization dialog the watcher saw is on screen, so it can't tell which program this is for. Deny or cancel it, unless another window names who asked.", .warning))
+        verdict = true
+    }
     if dialog.ownDialog, assessment.unapproved {
         lines.append(Line(caller?.code == nil
             ? "⚠ OWN DIALOG, AND THE KERNEL COULDN'T SAY WHETHER THE PROGRAM IS PART OF MACOS: whatever the dialog shows may be the program's own."
@@ -1125,11 +1312,28 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     if verdict || !assessment.agents.isEmpty { lines.append(Line("", .plain)) }
     lines.append(Line("Process chain (the program that asked first, then who started it):", .field))
     lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents)
-    let alarm = assessment.unapproved || approved.problem != nil || !assessment.agents.isEmpty ? "⚠ " : ""
+    let alarm = forAnother || assessment.unapproved || approved.problem != nil || !assessment.agents.isEmpty ? "⚠ " : ""
     let fileName = { (path: String) in (path as NSString).lastPathComponent }
-    let name = (dialog.kind == .keychain ? dialog.name.map(fileName) : dialog.name) ?? caller?.executable.map(fileName) ?? "?"
-    let kind = dialog.kind == .keychain ? "Keychain dialog" : "Touch ID dialog"
-    return Report(title: "\(alarm)\(kind): \(visible(name)) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
+    let name = (dialog.kind == .touchID ? dialog.name : dialog.name.map(fileName)) ?? caller?.executable.map(fileName) ?? "?"
+    return Report(title: "\(alarm)\(dialog.kind.shortName): \(visible(name)) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
+}
+
+/// A dialog's report, and whether it gets a window. The lock screen gets none, and neither
+/// does SecurityAgent's Touch ID for an authorization dialog: that dialog has its own.
+func delivery(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents: [KnownAgent]) -> (report: Report, window: Bool) {
+    if isSecurityAgent(dialog, chain: chain), !dialog.authorizationsOnScreen.isEmpty {
+        return (securityAgentReport(dialog), false)
+    }
+    return (dialogReport(dialog, chain: chain, approved: approved, agents: agents), !isLockScreen(dialog, chain: chain))
+}
+
+/// One line for the log file: SecurityAgent asked for Touch ID for an authorization dialog
+/// that has a window of its own. The time it was shown ties the line to that dialog's report.
+func securityAgentReport(_ dialog: Dialog) -> Report {
+    let shown = dialog.authorizationsOnScreen.map { "pid \($0.pid) (shown at \(clockTime(fromLog: $0.timestamp)))" }
+    let target = shown.count == 1 ? "the authorization dialog for \(shown[0])" : "one of the authorization dialogs for \(shown.joined(separator: ", "))"
+    return Report(title: "", lines: [Line(
+        "\(clockTime(fromLog: dialog.timestamp))  SecurityAgent, pid \(dialog.pid), asks for Touch ID for \(target)", .title)])
 }
 
 /// One line for the log file: the dialog has closed. The time it was shown ties the line to
@@ -1141,14 +1345,26 @@ func closedReport(_ dialog: Dialog, timestamp: String) -> Report {
 }
 
 let loginwindowPath = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+let securityAgentPath = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
+
+/// Whether the kernel says the process that asked for the dialog runs macOS's own program
+/// at this path, with valid code.
+func asksAsMacOSProgram(_ path: String, _ dialog: Dialog, chain: Chain) -> Bool {
+    guard let caller = chain.entries.first, caller.pid == dialog.pid, let code = caller.code else { return false }
+    return caller.executable == path && code.platform && code.valid
+}
 
 /// The lock screen asking for Touch ID to unlock, as the kernel's facts show it: macOS's
 /// own loginwindow draws it. It is logged but gets no window, or every unlock would.
 func isLockScreen(_ dialog: Dialog, chain: Chain) -> Bool {
-    guard dialog.ownDialog, let caller = chain.entries.first, caller.pid == dialog.pid,
-          let code = caller.code
-    else { return false }
-    return caller.executable == loginwindowPath && code.platform && code.valid
+    dialog.ownDialog && asksAsMacOSProgram(loginwindowPath, dialog, chain: chain)
+}
+
+/// macOS's own SecurityAgent asking coreauthd for Touch ID, as the kernel's facts show it.
+/// It draws the dialogs of authd and securityd and asks on their behalf, so the program
+/// behind the dialog is the one they name, not SecurityAgent.
+func isSecurityAgent(_ dialog: Dialog, chain: Chain) -> Bool {
+    dialog.kind == .touchID && asksAsMacOSProgram(securityAgentPath, dialog, chain: chain)
 }
 
 /// The texts a program sent with its request, one per line, by option key.
@@ -1260,7 +1476,7 @@ final class Watcher {
     private func launch() {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        process.arguments = ["stream", "--style", "ndjson", "--predicate", logPredicate]
+        process.arguments = ["stream", "--style", "ndjson", "--level", logLevel, "--predicate", logPredicate]
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
@@ -1300,7 +1516,7 @@ final class Watcher {
                 let text = "Watching again. Dialogs shown between \(clockTime(stoppedAt)) and \(clockTime(Date())) were not seen."
                 deliver(problemReport(text, title: "touchid-watcher: watching again"), true)
             } else {
-                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID, password and keychain dialogs, pid \(getpid())", .title)]), false)
+                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID, password, keychain and authorization dialogs, pid \(getpid())", .title)]), false)
             }
         case .nothing:
             break
@@ -1315,9 +1531,8 @@ final class Watcher {
         switch finding {
         case .dialog(let dialog):
             // First, while the program that asked still waits for the dialog.
-            let chain = walkChain(from: dialog.pid, in: processes)
-            deliver(dialogReport(dialog, chain: chain, approved: loadApprovals(), agents: agents),
-                    !isLockScreen(dialog, chain: chain))
+            let shown = delivery(dialog, chain: walkChain(from: dialog.pid, in: processes), approved: loadApprovals(), agents: agents)
+            deliver(shown.report, shown.window)
         case .closed(let dialog, let timestamp):
             deliver(closedReport(dialog, timestamp: timestamp), false)
             if let key = dialog.key { dismiss(key) }
@@ -1514,7 +1729,7 @@ enum Main {
         }
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Watching for Touch ID, password and keychain dialogs")
+            reason: "Watching for Touch ID, password, keychain and authorization dialogs")
         let signals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -1540,7 +1755,7 @@ enum Main {
             let report: Report
             switch finding {
             case .dialog(let dialog):
-                report = dialogReport(dialog, chain: chain, approved: approved, agents: agents)
+                report = delivery(dialog, chain: chain, approved: approved, agents: agents).report
             case .closed(let dialog, let timestamp):
                 report = closedReport(dialog, timestamp: timestamp)
             case .unanswered(let request, let timestamp):

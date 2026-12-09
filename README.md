@@ -1,8 +1,9 @@
 # touchid-watcher
 
-Each time macOS shows a Touch ID or password dialog, or a keychain dialog asking whether a
-program may use one of your items, touchid-watcher opens a window at the top right of the
-screen. The window shows which process asked for the dialog and the chain of processes that
+Each time macOS shows a Touch ID or password dialog, a keychain dialog asking whether a
+program may use one of your items, or an authorization dialog asking for an administrator's
+password so that a program can make changes, touchid-watcher opens a window at the top
+right of the screen. The window shows which process asked for the dialog and the chain of processes that
 started it, up to launchd (PID 1), so you can judge whether to approve.
 It only shows evidence: it never approves or denies anything.
 
@@ -45,7 +46,7 @@ Needs macOS 26 (tested on Darwin 25.6) and Swift (Xcode or the Command Line Tool
 make test        # tests that need no dialog
 make install     # asks for your password: root owns what it installs
 make approve FILE=path/to/program   # for each unsigned program you trust, after each build
-make e2e         # real dialogs: Touch ID from a program you never approved, then a keychain one (click Deny)
+make e2e         # real dialogs: Touch ID from a program you never approved, a keychain one (click Deny), an authorization one (click Cancel)
 ```
 
 `make install` builds as you and copies with `sudo`. It installs whatever this checkout
@@ -174,13 +175,40 @@ Process chain (the program that asked first, then who started it):
 chain is the evidence. Keychain dialogs get the same verdict as Touch ID dialogs, from the
 same facts.
 
+An authorization dialog ("security wants to make changes"), for a command Claude Code ran:
+
+```
+==== 11:53:31  Authorization dialog for pid 93061 ====
+Program path:    "/usr/bin/security"  (from authd; the dialog names the program after it)
+Rights asked:    "system.privilege.admin"  (named by the program that asked)
+Code hash:       efd1…  (from the kernel: the code that runs)
+Part of macOS:   yes  (from the kernel)
+
+⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 59264
+
+Process chain (the program that asked first, then who started it):
+  93061  security authorize -u system.privilege.admin
+         executable: /usr/bin/security
+  93025  /bin/zsh -c …
+  59264  claude  ◀ Claude Code
+...
+```
+
+`osascript -e 'do shell script "…" with administrator privileges'`, the usual way to get
+root from a script, asks the same way, and so do installers, app updaters and privileged
+helpers. The rights are names the program chose: `system.privilege.admin` lets it run
+anything as root. These dialogs get the same verdict too. SecurityAgent draws them, and when it offers Touch ID it
+asks coreauthd for it on its own behalf: that request gets a line in the log, not a window
+of its own, since the dialog's window already names who asked.
+
 What each part shows, and who controls it:
 
 | Part | Where it comes from | Can the program fake it? |
 |---|---|---|
 | Name in dialog | coreauthd: the executable's file name | Yes: a file can have any name |
 | Reason | the program that asked | Yes |
-| Program path (keychain dialogs) | securityd: the path of the code that asked | No, but the program chose where it lives and what it is called |
+| Program path (keychain and authorization dialogs) | securityd or authd: the path of the code that asked | No, but the program chose where it lives and what it is called |
+| Rights asked (authorization dialogs) | the program that asked | Yes |
 | Code hash | the kernel | No, for the code it runs (but see injection under [Known limits](#known-limits)) |
 | Part of macOS | the kernel's platform-binary flag | No |
 | Signed by | the signature of the file at `executable:`, counted only if it covers the kernel's code hash | No: Apple issues the certificate. But anyone can buy a Developer ID |
@@ -201,6 +229,9 @@ Highlights:
   approved. It also appears when the kernel no longer considers the program's code valid
   or couldn't report on it, and when `Signed by` is `unknown`: for example, when the file
   at the program's path is no longer the code that runs.
+- **⚠ TOUCH ID FOR ANOTHER PROGRAM** (red): SecurityAgent asked for Touch ID while no
+  authorization dialog the watcher saw was on screen, so it can't say which program the
+  dialog is for. Deny or cancel it, unless another window names who asked.
 - **⚠ KNOWN AGENT IN CHAIN** (orange): a process in the chain runs a known agent's
   executable (Claude Code: anything under `~/.local/share/claude/versions/`). It shows that
   an agent is in the chain. The absence of the highlight doesn't prove that none is: an
@@ -245,13 +276,17 @@ open; the oldest closes first. Every report also goes to the log file.
 
 ## When it stops understanding macOS
 
-The watcher reads coreauthd's and securityd's log messages, which Apple doesn't document.
-It says so in a window when they stop making sense:
+The watcher reads coreauthd's, securityd's and authd's log messages, which Apple doesn't
+document. It says so in a window when they stop making sense:
 
 - **Unknown message format.** Each log entry carries its format string. A format the
   watcher doesn't know is reported once per format.
-- **Unreadable dialog line.** A `showing UI` or `displaying keychain prompt` line the
-  watcher can't read gets a window every time, telling you to deny.
+- **Unreadable dialog line.** A `showing UI`, `displaying keychain prompt` or
+  `running mechanism` line the watcher can't read gets a window every time, telling you to
+  deny.
+- **An authorization dialog for a request the watcher didn't see.** authd names the
+  process that asked in a line of its own, before the dialog. When that line is missing or
+  unreadable, the dialog gets a window telling you to deny or cancel it.
 - **A dialog from securityd that isn't a keychain prompt it knows.** securityd logs each
   dialog it has SecurityAgent show. One that no keychain prompt explains, such as a request
   to unlock a keychain, gets a window: the watcher can't tell which process asked, so deny
@@ -269,8 +304,11 @@ After each macOS update, run `make e2e`.
 It runs:
 
 ```
-log stream --style ndjson --predicate '(process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL" OR eventMessage BEGINSWITH "evaluatePolicy" OR eventMessage BEGINSWITH "Determined name" OR eventMessage BEGINSWITH "RemoteUI completed rid:")) OR (process == "securityd" AND subsystem == "com.apple.securityd" AND (eventMessage BEGINSWITH "displaying keychain prompt for " OR eventMessage BEGINSWITH "new SecurityAgentXPCQuery(" OR (eventMessage BEGINSWITH "SecurityAgentXPCQuery(" AND eventMessage ENDSWITH ") dying")))'
+log stream --style ndjson --level info --predicate '(process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL:" OR eventMessage BEGINSWITH "evaluatePolicy:" OR eventMessage BEGINSWITH "Determined name" OR eventMessage BEGINSWITH "RemoteUI completed rid:")) OR (process == "securityd" AND subsystem == "com.apple.securityd" AND (eventMessage BEGINSWITH "displaying keychain prompt for " OR eventMessage BEGINSWITH "new SecurityAgentXPCQuery(" OR (eventMessage BEGINSWITH "SecurityAgentXPCQuery(" AND eventMessage ENDSWITH ") dying"))) OR (process == "authd" AND subsystem == "com.apple.Authorization" AND (eventMessage BEGINSWITH "Process " OR (eventMessage BEGINSWITH "engine " AND eventMessage CONTAINS ": running mechanism ") OR eventMessage BEGINSWITH "Succeeded authorizing right " OR eventMessage BEGINSWITH "Failed to authorize right " OR eventMessage BEGINSWITH "Evaluate cancelled or failed "))'
 ```
+
+`--level info` is for authd, which names the process that asked only at the info level.
+macOS streams those messages but doesn't keep them on disk.
 
 coreauthd shows a dialog in one of two ways, and the watcher follows both.
 
@@ -320,6 +358,32 @@ profile for `com.apple.securityd`, on the sealed system volume
 (`/System/Library/Preferences/Logging/Subsystems/com.apple.securityd.plist`), makes its
 messages public, so the path isn't redacted.
 
+**authd has SecurityAgent ask for an administrator's password**: a program asks for rights
+with Authorization Services (`AuthorizationCopyRights`), and the rule for one of them needs
+you to authenticate. authd, which runs as root, numbers each request's evaluation (its
+`engine`) and logs:
+
+1. `Process /usr/bin/security (PID 89715) evaluates 1 rights with flags 00000003 (engine 2585244, token …): ("system.privilege.admin")`,
+   at the info level. The pid is the process that sent the request, as the kernel
+   identifies it to authd. The path and the rights can hold any text, so the watcher takes
+   the pid and engine only when the part between them occurs once in the line.
+2. `engine 2585244: running mechanism builtin:authenticate (1 of 3)`. This is the trigger: a
+   mechanism not marked `,privileged` runs in SecurityAgent, which shows the dialog.
+   Privileged ones run as root in authorizationhost and show nothing, such as the lock
+   screen's password check.
+3. `Evaluate cancelled or failed -60006 (engine 2585244)`, or `Succeeded authorizing right …`
+   or `Failed to authorize right …`, both ending with `(engine 2585244)`: the dialog has
+   closed, and its window closes.
+
+When SecurityAgent offers Touch ID, it asks coreauthd for it in a request of its own
+(`uiDelegate:1`, from SecurityAgent's pid). The watcher recognizes SecurityAgent by kernel
+facts only: the program is
+`/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent`
+and its code is valid and part of macOS. If an authorization dialog is on screen, or closed
+in the 3 s before (messages from different processes can arrive out of order), the request
+gets a line in the log, not a window. Otherwise it gets a window with **⚠ TOUCH ID FOR
+ANOTHER PROGRAM**.
+
 The program that asked is still waiting while the dialog is open. So at the trigger, the
 watcher reads the chain:
 
@@ -353,10 +417,18 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
     `security`, each with its SecurityAgent query and the end of that query when you
     denied it; `tests/fixtures/coreauthd-closed-dialogs.ndjson` has two Touch ID dialogs
     that closed, one cancelled by the user and one withdrawn by the program;
+    `tests/fixtures/authd-authorization-dialogs.ndjson` has two authorization dialogs from
+    `security`, recorded with `--level info`, each cancelled, where SecurityAgent didn't
+    offer Touch ID;
   - made-up edge cases (bare and escaped reasons, forged text inside reasons and names,
     unknown formats, requests without a dialog, keychain prompts whose path or access list
     imitates the pid, SecurityAgent queries that no keychain prompt explains, ends of
-    dialogs that belong to another dialog or to none);
+    dialogs that belong to another dialog or to none, authorization requests whose path or
+    rights imitate the pid and engine, rights whose names imitate the engine, dialogs for
+    requests the watcher didn't see, SecurityAgent's Touch ID with an authorization dialog
+    on screen, just closed, or none);
+  - the log predicate: it selects authd's lines, and coreauthd's requests but not the
+    results that `--level info` adds;
   - chain walking on fake process tables (exited parent, loop, reused PID, launchd
     parent), and the highlights;
   - the approved list: the ownership checks on the file and every folder above it, and
@@ -376,13 +448,19 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
   kept out of your search list and deleted at the end, holding an item that trusts no
   program, and has `/usr/bin/security` read it. Click Deny in the keychain dialog. It checks
   that the watcher logged a keychain dialog for that pid and, once you answered, saw it
-  close. To check a watcher started with
-  `make run`, set `WATCHER_LOG` to the file its output goes to.
+  close. Last, `e2e/authorization.sh` has `/usr/bin/security` ask authd for
+  `system.privilege.admin`. Click Cancel; approving is harmless too, since `security`
+  discards the right. It checks that the watcher logged an authorization dialog for that
+  pid with that right, that SecurityAgent's Touch ID, if offered, got no window of its own,
+  and that the dialog's window closed. To check a watcher started with `make run`, set
+  `WATCHER_LOG` to the file its output goes to.
 - `make demo` shows a sample window for your shell's own chain, with no dialog.
 - `touchid-watcher --replay FILE` reads recorded ndjson, for example from
   `log show --style ndjson --start '2026-12-03 11:00' --end '2026-12-03 11:30' --predicate '…'`
   with the predicate above. It doesn't look up processes, since their PIDs may belong to
-  other programs by now.
+  other programs by now. `log show` has no info-level messages from authd, so a replayed
+  authorization dialog can't name the process that asked; record with `log stream --level
+  info` for that.
 
 ## Known limits
 
@@ -422,13 +500,14 @@ operations for the caller. The watcher takes the caller from `showing UI`, never
   terminal. The chain then looks like one you started. Whether macOS's Automation
   permission blocks this from inside Terminal hasn't been checked.
 - **It sees the dialogs that go through coreauthd, from any program** (sudo with Touch ID,
-  password managers, System Settings), **and securityd's keychain access prompts**. It
-  knows two ways coreauthd shows them (see [How it works](#how-it-works)). The second was
-  found when a System Settings dialog got no window, so there may be others. Other dialogs
-  securityd has SecurityAgent show, such as unlocking a keychain, get a window that can't
-  say who asked. Dialogs that use neither aren't seen, such as sudo asking for your
-  password in a terminal. Dialogs that authd has SecurityAgent show, such as an installer
-  asking for an administrator's password, weren't tested.
+  password managers, System Settings), **securityd's keychain access prompts and authd's
+  authorization dialogs**. It knows two ways coreauthd shows them (see
+  [How it works](#how-it-works)). The second was found when a System Settings dialog got no
+  window, so there may be others. Other dialogs securityd has SecurityAgent show, such as
+  unlocking a keychain, get a window that can't say who asked. Dialogs that use none of
+  them aren't seen, such as sudo asking for your password in a terminal. An authorization
+  dialog with Touch ID was seen in macOS's own log only, never through the watcher: it
+  offered Touch ID for an app, not for `security`.
 - **A program that draws its own dialog decides what it says.** The watcher shows the texts
   it sent and whether it is part of macOS, not what is on screen.
 - **The chain is read in steps.** A process exiting, and its PID being reused, between

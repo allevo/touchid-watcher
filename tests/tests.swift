@@ -47,6 +47,26 @@ func keychainPrompt(_ path: String, pid: Int32, acl: String = "<AclValidationCon
 let agentQuery = "new SecurityAgentXPCQuery(0x16ba9a3a0)"
 let agentQueryEnd = "SecurityAgentXPCQuery(0x16ba9a3a0) dying"
 
+/// authd's info line for a request for rights, as macOS 26 logs it.
+func authorizationRequest(_ path: String, pid: Int32, engine: UInt64, rights: String = "(\n    \"system.privilege.admin\"\n)") -> String {
+    "Process \(path) (PID \(pid)) evaluates 1 rights with flags 00000003 (engine \(engine), token 2579827): \(rights)"
+}
+
+func mechanism(_ name: String, engine: UInt64) -> String { "engine \(engine): running mechanism \(name) (1 of 3)" }
+
+func authorizationFailed(_ right: String, engine: UInt64) -> String {
+    "Failed to authorize right '\(right)' by client '/usr/bin/security' [7] for authorization created by '/usr/bin/security' [7] (3,0) (-60006) (engine \(engine))"
+}
+
+func authorized(_ right: String, engine: UInt64) -> String {
+    "Succeeded authorizing right '\(right)' by client '/a' [7] for authorization created by '/a' [7] (3,0) (engine \(engine))"
+}
+
+/// SecurityAgent asking coreauthd for Touch ID for a dialog it draws, as on macOS 26.
+func securityAgentTouchID(rid: UInt64 = 803) -> String {
+    "evaluatePolicy:1008 options:{\n    1023 = 2;\n    1043 = 1;\n}, uiDelegate:1 on ContextProxy[80561:0:186:7312] rid:\(rid)"
+}
+
 func closed(_ findings: [Finding]) -> [Dialog] {
     findings.compactMap { if case .closed(let dialog, _) = $0 { dialog } else { nil } }
 }
@@ -128,11 +148,13 @@ enum Tests {
         recordedOwnDialogs()
         recordedKeychainPrompts()
         recordedClosedDialogs()
+        recordedAuthorizationDialogs()
         logLines()
         options()
         messages()
         correlation()
         keychainCorrelation()
+        authorizationCorrelation()
         closing()
         chains()
         approvedLists()
@@ -205,7 +227,47 @@ enum Tests {
         }
     }
 
+    static func recordedAuthorizationDialogs() {
+        test("recorded macOS 26 log: two authorization dialogs from security, each cancelled, without Touch ID") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("authd-authorization-dialogs.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(shown.map(\.pid), [89715, 89887])
+            checkEqual(Set(shown.map(\.kind)), [.authorization])
+            checkEqual(Set(shown.map(\.name)), ["/usr/bin/security"])
+            checkEqual(shown.map(\.rights), [["system.privilege.admin"], ["system.privilege.admin"]])
+            checkEqual(shown.map(\.key), [.authorizationEngine(2585244), .authorizationEngine(2585246)])
+            checkEqual(shown.first?.timestamp, "2026-12-09 11:45:04.782938+0100")
+            checkEqual(found, [
+                .dialog(shown[0]), .closed(shown[0], timestamp: "2026-12-09 11:45:36.685344+0100"),
+                .dialog(shown[1]), .closed(shown[1], timestamp: "2026-12-09 11:45:46.971767+0100"),
+            ])
+        }
+    }
+
     static func logLines() {
+        test("log predicate: authd's lines, and coreauthd's requests but not their results") {
+            let predicate = NSPredicate(format: logPredicate)
+            func selects(_ process: String, _ subsystem: String, _ message: String) -> Bool {
+                predicate.evaluate(with: ["process": process, "subsystem": subsystem, "eventMessage": message])
+            }
+            let authd = "com.apple.Authorization"
+            check(selects("authd", authd, authorizationRequest("/usr/bin/security", pid: 7, engine: 1)))
+            check(selects("authd", authd, mechanism("builtin:authenticate", engine: 1)))
+            check(selects("authd", authd, authorized("system.privilege.admin", engine: 1)))
+            check(selects("authd", authd, authorizationFailed("system.privilege.admin", engine: 1)))
+            check(selects("authd", authd, "Evaluate cancelled or failed -60006 (engine 1)"))
+            check(!selects("authd", authd, "engine 1: authorize result: 0"))
+            check(!selects("authd", "com.apple.securityd", mechanism("builtin:authenticate", engine: 1)))
+            check(!selects("SecurityAgent", authd, mechanism("builtin:authenticate", engine: 1)))
+            let la = "com.apple.LocalAuthentication"
+            check(selects("coreauthd", la, request(1, pid: 5, options: "")))
+            check(selects("coreauthd", la, securityAgentTouchID()))
+            check(!selects("coreauthd", la, "evaluatePolicy rid:108279 returned Error Domain=com.apple.LocalAuthentication Code=-1004"))
+            check(!selects("coreauthd", la, "evaluateACL rid:108279 returned Error Domain=com.apple.LocalAuthentication Code=-2"))
+            check(selects("securityd", "com.apple.securityd", agentQueryEnd))
+            checkEqual(logLevel, "info")
+        }
         test("log lines: banner, summary, unreadable lines and events") {
             checkEqual(parseLogLine(#"Filtering the log data using "process == \"coreauthd\"""#), .banner)
             checkEqual(parseLogLine(#"{"count": 232, "finished": 1}"#), .nothing)
@@ -296,6 +358,49 @@ enum Tests {
             checkEqual(parseMessage(keychainPrompt("/tmp/x", pid: 66, acl: "<KeychainPromptAclSubject(desc:a(1); ACL: b)>")), nil)
             checkEqual(parseMessage(keychainPrompt("/tmp/x(1)", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/x(1)"))
             checkEqual(parseMessage(keychainPrompt("/tmp/é\u{301}(1);", pid: 66)), .keychainPrompt(pid: 66, path: "/tmp/é\u{301}(1);"))
+        }
+        test("messages: authd's requests, with their rights") {
+            checkEqual(parseMessage(authorizationRequest("/usr/bin/security", pid: 89715, engine: 2585244)),
+                       .authorizationRequest(AuthorizationRequest(engine: 2585244, pid: 89715, path: "/usr/bin/security",
+                                                                  rights: ["system.privilege.admin"])))
+            let two = "(\n    \"com.example.app.update\",\n    \"system.privilege.admin\"\n)"
+            checkEqual(parseMessage(authorizationRequest("/Applications/Example App.app", pid: 7, engine: 3, rights: two)),
+                       .authorizationRequest(AuthorizationRequest(engine: 3, pid: 7, path: "/Applications/Example App.app",
+                                                                  rights: ["com.example.app.update", "system.privilege.admin"])))
+            func rights(_ text: String) -> [String]? {
+                guard case .authorizationRequest(let request) = parseMessage(authorizationRequest("/a", pid: 7, engine: 3, rights: text))
+                else { return ["not a request"] }
+                return request.rights
+            }
+            checkEqual(rights("(\n)"), [])
+            checkEqual(rights("(\n    bare,\n    \"say \\\"hi\\\"\"\n)"), ["bare", "say \"hi\""])
+            checkEqual(rights("<private>"), nil)
+            checkEqual(rights("(\n    \"a\"\n) more"), nil)
+            checkEqual(rights("(\n    \"a\"\n"), nil)
+        }
+        test("messages: a request whose path or rights imitate the pid and engine is not read") {
+            let forged = " (PID 1) evaluates 1 rights with flags 00000000 (engine 5, token 6): "
+            checkEqual(parseMessage(authorizationRequest("/tmp/x\(forged)(", pid: 66, engine: 7)), nil)
+            checkEqual(parseMessage(authorizationRequest("/tmp/x", pid: 66, engine: 7, rights: "(\n    \"a\(forged)b\"\n)")), nil)
+            checkEqual(parseMessage(authorizationRequest("/tmp/x (PID 1)", pid: 66, engine: 7)),
+                       .authorizationRequest(AuthorizationRequest(engine: 7, pid: 66, path: "/tmp/x (PID 1)", rights: ["system.privilege.admin"])))
+            checkEqual(parseMessage("Process /tmp/x evaluates something new"), nil)
+        }
+        test("messages: authd's mechanisms and ends") {
+            checkEqual(parseMessage(mechanism("builtin:authenticate", engine: 2585244)), .mechanism(engine: 2585244, name: "builtin:authenticate"))
+            checkEqual(parseMessage(mechanism("builtin:authenticate,privileged", engine: 1)),
+                       .mechanism(engine: 1, name: "builtin:authenticate,privileged"))
+            checkEqual(parseMessage("engine x: running mechanism builtin:authenticate (1 of 3)"), nil)
+            checkEqual(parseMessage("engine 1: running mechanism builtin:authenticate"), nil)
+            checkEqual(parseMessage("Evaluate cancelled or failed -60006 (engine 2585244)"), .authorizationEnded(engine: 2585244))
+            checkEqual(parseMessage("Evaluate cancelled or failed -60006 (engine 1) again"), nil)
+            checkEqual(parseMessage(authorizationFailed("system.privilege.admin", engine: 2585244)), .authorizationEnded(engine: 2585244))
+            checkEqual(parseMessage(authorized("system.privilege.admin", engine: 9)), .authorizationEnded(engine: 9))
+            checkEqual(parseMessage("Failed to authorize right 'x' in a new way"), nil)
+        }
+        test("messages: a right's name can't change the engine that ends the line") {
+            checkEqual(parseMessage(authorizationFailed("x (engine 1)", engine: 9)), .authorizationEnded(engine: 9))
+            checkEqual(parseMessage(authorized("x' (engine 1)", engine: 9)), .authorizationEnded(engine: 9))
         }
         test("messages: a dialog closed") {
             checkEqual(parseMessage("RemoteUI completed rid: 108229"), .uiCompleted(requestID: 108229))
@@ -440,6 +545,85 @@ enum Tests {
                 }
                 checkEqual(correlator.handle(event(agentQuery, thread: 3), at: t0), [])
             }
+        }
+    }
+
+    static func authorizationCorrelation() {
+        test("authorization: a request is a dialog once a mechanism runs in SecurityAgent, and closes when it ends") {
+            let correlator = Correlator()
+            checkEqual(correlator.handle(event(authorizationRequest("/usr/bin/security", pid: 7, engine: 1)), at: t0), [])
+            checkEqual(correlator.handle(event(mechanism("builtin:reset-password,privileged", engine: 1)), at: t0), [])
+            let shown = dialogs(correlator.handle(event(mechanism("builtin:authenticate", engine: 1), at: "ts"), at: t0))
+            checkEqual(shown, [Dialog(timestamp: "ts", pid: 7, name: "/usr/bin/security", reason: nil, matchedBy: .nothing,
+                                      kind: .authorization, key: .authorizationEngine(1), rights: ["system.privilege.admin"])])
+            checkEqual(correlator.handle(event(mechanism("builtin:other", engine: 1)), at: t0), [])
+            checkEqual(correlator.handle(event("Evaluate cancelled or failed -60006 (engine 2)"), at: t0 + 1), [])
+            checkEqual(correlator.handle(event("Evaluate cancelled or failed -60006 (engine 1)", at: "end"), at: t0 + 1),
+                       [.closed(shown[0], timestamp: "end")])
+            checkEqual(correlator.handle(event(authorizationFailed("system.privilege.admin", engine: 1)), at: t0 + 1), [])
+        }
+        test("authorization: a request that needs no dialog is never reported") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(authorizationRequest("/a", pid: 7, engine: 1)), at: t0)
+            checkEqual(correlator.handle(event(mechanism("builtin:authenticate,privileged", engine: 1)), at: t0), [])
+            checkEqual(correlator.handle(event(authorized("system.privilege.admin", engine: 1)), at: t0), [])
+            checkEqual(correlator.expire(at: t0 + 7200), [])
+        }
+        test("authorization: each right of a request can show its own dialog") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(authorizationRequest("/a", pid: 7, engine: 1)), at: t0)
+            _ = correlator.handle(event(mechanism("builtin:authenticate", engine: 1)), at: t0)
+            checkEqual(closed(correlator.handle(event(authorized("first", engine: 1)), at: t0 + 1)).count, 1)
+            checkEqual(dialogs(correlator.handle(event(mechanism("builtin:authenticate", engine: 1)), at: t0 + 2)).map(\.pid), [7])
+        }
+        test("authorization: a dialog for an engine with no request says to deny, once per engine") {
+            let correlator = Correlator()
+            let found = correlator.handle(event(mechanism("builtin:authenticate", engine: 1)), at: t0)
+            checkEqual(found.count, 1)
+            if case .problem(let key, let text) = found.first {
+                checkEqual(key, nil)
+                check(text.hasPrefix("macOS is showing an authorization dialog") && text.contains("Deny or cancel it"), text)
+            }
+            checkEqual(correlator.handle(event(mechanism("builtin:other", engine: 1)), at: t0), [])
+            checkEqual(problems(correlator.handle(event(mechanism("builtin:authenticate", engine: 2)), at: t0)).count, 1)
+            _ = correlator.handle(event(authorizationRequest("/a", pid: 7, engine: 3)), at: t0)
+            checkEqual(problems(correlator.handle(event(mechanism("builtin:authenticate", engine: 3)), at: t0 + 3600)).count, 1)
+        }
+        test("authorization: an unreadable mechanism line says to deny, every time") {
+            let correlator = Correlator()
+            for _ in 0..<2 {
+                let found = correlator.handle(event("engine x: running mechanism builtin:authenticate (1 of 3)"), at: t0)
+                checkEqual(found.count, 1)
+                if case .problem(let key, let text) = found.first {
+                    checkEqual(key, nil)
+                    check(text.contains("Deny or cancel it"), text)
+                }
+            }
+        }
+        test("authorization: a request whose pid can't be read leaves its dialog unexplained") {
+            let correlator = Correlator()
+            let forged = authorizationRequest("/tmp/x (PID 1) evaluates 1 rights with flags 00000000 (engine 5, token 6): (", pid: 66, engine: 5)
+            let first = correlator.handle(event(forged), at: t0)
+            checkEqual(dialogs(first), [])
+            check(first.allSatisfy { if case .problem(let key, _) = $0 { key != nil } else { false } }, "\(first)")
+            checkEqual(problems(correlator.handle(event(mechanism("builtin:authenticate", engine: 5)), at: t0)).count, 1)
+        }
+        test("authorization: SecurityAgent's Touch ID comes with the authorization dialogs on screen, or just closed") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(authorizationRequest("/Applications/Example.app", pid: 61514, engine: 2584566)), at: t0)
+            let shown = dialogs(correlator.handle(event(mechanism("builtin:authenticate", engine: 2584566)), at: t0))
+            let preflight = "evaluatePolicy:1008 options:{\n    1023 = 2;\n    1000 = 1;\n}, uiDelegate:0 on ContextProxy[80561:0:186:7312] rid:802"
+            checkEqual(correlator.handle(event(preflight), at: t0), [])
+            checkEqual(dialogs(correlator.handle(event(securityAgentTouchID()), at: t0 + 0.1)).map(\.authorizationsOnScreen), [shown])
+            _ = correlator.handle(event("Evaluate cancelled or failed -60006 (engine 2584566)"), at: t0 + 3)
+            checkEqual(dialogs(correlator.handle(event(securityAgentTouchID(rid: 807)), at: t0 + 3.1)).map(\.authorizationsOnScreen), [shown])
+            checkEqual(dialogs(correlator.handle(event(securityAgentTouchID(rid: 808)), at: t0 + 6)).map(\.authorizationsOnScreen), [[]])
+        }
+        test("authorization: a Touch ID dialog coreauthd draws also records the authorization dialogs on screen") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(authorizationRequest("/a", pid: 7, engine: 1)), at: t0)
+            let shown = dialogs(correlator.handle(event(mechanism("builtin:authenticate", engine: 1)), at: t0))
+            checkEqual(dialogs(correlator.handle(event(showing(9, pid: 5)), at: t0)).map(\.authorizationsOnScreen), [shown])
         }
     }
 
@@ -853,6 +1037,91 @@ enum Tests {
             let escaped = plainText(dialogReport(hostile, chain: Chain(), approved: approvedList, agents: agents))
             check(!escaped.contains("\u{1b}") && !escaped.contains("\n==== fake"), escaped)
         }
+        test("report: an authorization dialog for osascript, run by Claude Code") {
+            var fake = claudeChain
+            fake.table[700] = FakeProcess(ppid: 650, started: 70, executable: "/usr/bin/osascript",
+                                          command: "osascript -e do shell script \"true\" with administrator privileges",
+                                          code: CodeIdentity(cdhash: "ef", valid: true, platform: true))
+            let dialog = Dialog(timestamp: "2026-12-09 11:45:04.782938+0100", pid: 700, name: "/usr/bin/osascript", reason: nil,
+                                matchedBy: .nothing, kind: .authorization, key: .authorizationEngine(1), rights: ["system.privilege.admin"])
+            let shown = delivery(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            let text = plainText(shown.report)
+            check(shown.window)
+            checkEqual(shown.report.title, "⚠ Authorization dialog: osascript (pid 700)")
+            checkEqual(shown.report.dialog, .authorizationEngine(1))
+            check(text.hasPrefix("==== 11:45:04  Authorization dialog for pid 700 ===="), text)
+            check(shown.report.lines.contains(Line(#"Program path:    "/usr/bin/osascript"  (from authd; the dialog names the program after it)"#, .field)), text)
+            check(shown.report.lines.contains(Line(#"Rights asked:    "system.privilege.admin"  (named by the program that asked)"#, .field)), text)
+            check(!text.contains("Reason:") && !text.contains("Drawn by:") && !text.contains("Name in dialog:"), text)
+            check(!shown.report.lines.contains { $0.style == .warning }, text)
+            check(shown.report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)), text)
+            check(shown.report.lines.contains(Line("    600  claude  ◀ Claude Code", .agent)), text)
+            checkEqual(plainText(closedReport(dialog, timestamp: "2026-12-09 11:45:36.685344+0100")),
+                       "==== 11:45:36  Authorization dialog for pid 700 closed (shown at 11:45:04) ====")
+        }
+        test("report: an authorization dialog gets the same verdict as any other, and its rights are escaped") {
+            func chain(_ code: CodeIdentity) -> Chain {
+                walkChain(from: 5, in: FakeProcesses(table: [
+                    5: FakeProcess(ppid: 1, executable: "/Applications/Example.app/Contents/MacOS/Example", command: "Example", code: code,
+                                   signature: .success(FileSignature(cdhash: code.cdhash, signer: nil))),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            var dialog = Dialog(timestamp: "", pid: 5, name: "/Applications/Example.app", reason: nil, matchedBy: .nothing,
+                                kind: .authorization, rights: ["com.example.app.update", "x\u{1b}[2J\n==== fake"])
+            let unapproved = dialogReport(dialog, chain: chain(otherBuild), approved: approvedList, agents: agents)
+            let text = plainText(unapproved)
+            check(text.contains("NOT AN APPROVED BUILD"), text)
+            checkEqual(unapproved.title, "⚠ Authorization dialog: Example.app (pid 5)")
+            check(!text.contains("\u{1b}") && !text.contains("\n==== fake"), text)
+            check(text.contains(#"Rights asked:    "com.example.app.update", "x\u{1b}[2J\u{a}==== fake""#), text)
+            let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
+            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            dialog.rights = nil
+            check(plainText(dialogReport(dialog, chain: Chain(), approved: approvedList, agents: agents)).contains("Rights asked:    unreadable"))
+            dialog.rights = []
+            check(plainText(dialogReport(dialog, chain: Chain(), approved: approvedList, agents: agents)).contains("Rights asked:    none"))
+        }
+        test("SecurityAgent: its Touch ID for an authorization dialog gets a line in the log, not a window") {
+            let agentCode = CodeIdentity(cdhash: "33", valid: true, platform: true)
+            func chain(_ path: String, _ code: CodeIdentity?) -> Chain {
+                walkChain(from: 80561, in: FakeProcesses(table: [
+                    80561: FakeProcess(ppid: 1, executable: path, command: path, code: code),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let authorization = Dialog(timestamp: "2026-12-09 11:10:14.860000+0100", pid: 61514, name: "/Applications/Example.app", reason: nil,
+                                       matchedBy: .nothing, kind: .authorization, key: .authorizationEngine(2584566))
+            var touchID = Dialog(timestamp: "2026-12-09 11:10:14.935000+0100", pid: 80561, name: nil, reason: nil, matchedBy: .requestID,
+                                 ownDialog: true, authorizationsOnScreen: [authorization])
+            let quiet = delivery(touchID, chain: chain(securityAgentPath, agentCode), approved: approvedList, agents: agents)
+            check(!quiet.window)
+            checkEqual(plainText(quiet.report),
+                       "==== 11:10:14  SecurityAgent, pid 80561, asks for Touch ID for the authorization dialog for pid 61514 (shown at 11:10:14) ====")
+            let other = Dialog(timestamp: "2026-12-09 11:10:20.000000+0100", pid: 7, name: "/a", reason: nil, matchedBy: .nothing, kind: .authorization)
+            var both = touchID
+            both.authorizationsOnScreen = [authorization, other]
+            check(plainText(delivery(both, chain: chain(securityAgentPath, agentCode), approved: approvedList, agents: agents).report)
+                .contains("for one of the authorization dialogs for pid 61514 (shown at 11:10:14), pid 7 (shown at 11:10:20)"))
+            let notSecurityAgent: [(String, CodeIdentity?)] = [
+                (securityAgentPath, otherBuild), (securityAgentPath, CodeIdentity(cdhash: "33", valid: false, platform: true)),
+                (securityAgentPath, nil), ("/tmp/SecurityAgent", agentCode),
+            ]
+            for (path, code) in notSecurityAgent {
+                let shown = delivery(touchID, chain: chain(path, code), approved: approvedList, agents: agents)
+                check(shown.window && !plainText(shown.report).contains("asks for Touch ID for"), "\(path) \(String(describing: code))")
+                check(!plainText(shown.report).contains("TOUCH ID FOR ANOTHER PROGRAM"), plainText(shown.report))
+            }
+            var keychain = touchID
+            keychain.kind = .keychain
+            check(!isSecurityAgent(keychain, chain: chain(securityAgentPath, agentCode)))
+            touchID.authorizationsOnScreen = []
+            let alone = delivery(touchID, chain: chain(securityAgentPath, agentCode), approved: approvedList, agents: agents)
+            check(alone.window)
+            check(alone.report.lines.contains { $0.style == .warning && $0.text.hasPrefix("⚠ TOUCH ID FOR ANOTHER PROGRAM") }, plainText(alone.report))
+            check(!plainText(alone.report).contains("NOT AN APPROVED BUILD"), plainText(alone.report))
+            checkEqual(alone.report.title, "⚠ Touch ID dialog: SecurityAgent (pid 80561)")
+        }
         test("lock screen: only macOS's own loginwindow, drawing its own dialog") {
             let loginwindow = CodeIdentity(cdhash: "22", valid: true, platform: true)
             func chain(_ path: String, _ code: CodeIdentity?) -> Chain {
@@ -863,6 +1132,8 @@ enum Tests {
             }
             let unlock = Dialog(timestamp: "", pid: 729, name: nil, reason: nil, matchedBy: .requestID, ownDialog: true)
             check(isLockScreen(unlock, chain: chain(loginwindowPath, loginwindow)))
+            check(!delivery(unlock, chain: chain(loginwindowPath, loginwindow), approved: approvedList, agents: agents).window)
+            check(delivery(unlock, chain: chain("/tmp/loginwindow", loginwindow), approved: approvedList, agents: agents).window)
             check(!isLockScreen(unlock, chain: chain(loginwindowPath, otherBuild)), "not part of macOS")
             check(!isLockScreen(unlock, chain: chain(loginwindowPath, CodeIdentity(cdhash: "22", valid: false, platform: true))), "invalid code")
             check(!isLockScreen(unlock, chain: chain(loginwindowPath, nil)), "unknown code")
