@@ -93,13 +93,29 @@ struct FakeProcess {
     var command: String?
     var code: CodeIdentity?
     var signature: Result<FileSignature, Error>?
+    /// The process's version; its pid if not given.
+    var version: Int32?
+    /// The version of the process that forked it; its parent's if not given, as when the
+    /// parent still runs.
+    var parentVersion: Int32?
+    var uniqueID: UInt64?
+    /// The kernel gives no versions for it.
+    var hidesIdentity = false
 }
 
 struct FakeProcesses: ProcessSource {
     var table: [Int32: FakeProcess]
+    /// What the history recorded, by version.
+    var history: [Int32: RecordedProcess] = [:]
+    func version(of pid: Int32) -> Int32 { table[pid]?.version ?? pid }
     func facts(_ pid: Int32) -> ProcessFacts? {
-        table[pid].map { ProcessFacts(ppid: $0.ppid, uid: $0.uid, started: $0.started) }
+        table[pid].map { process in
+            ProcessFacts(ppid: process.ppid, uid: process.uid, started: process.started, identity: process.hidesIdentity ? nil : KernelIdentity(
+                uniqueID: process.uniqueID ?? UInt64(pid), version: version(of: pid),
+                parentVersion: process.parentVersion ?? version(of: process.ppid), parentUniqueID: UInt64(process.ppid)))
+        }
     }
+    func recorded(version: Int32) -> RecordedProcess? { history[version] }
     func executable(_ pid: Int32) -> String? { table[pid]?.executable }
     func commandLines(_ pids: [Int32]) -> [Int32: String] {
         var result: [Int32: String] = [:]
@@ -136,6 +152,29 @@ let claudeChain = FakeProcesses(table: [
                      command: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
     1: FakeProcess(ppid: 0, uid: 0, started: 1, executable: "/sbin/launchd", command: "/sbin/launchd"),
 ])
+
+/// A process the history recorded, which has exited.
+func recordedProcess(_ pid: Int32, version: Int32, parentVersion: Int32, ppid: Int32 = 1, started: Double = 0,
+                     executable: String, command: String) -> RecordedProcess {
+    RecordedProcess(pid: pid, ppid: ppid, uid: getuid(), started: started,
+                    identity: KernelIdentity(uniqueID: UInt64(version) * 1000, version: version, parentVersion: parentVersion,
+                                             parentUniqueID: UInt64(ppid)),
+                    executable: executable, command: command)
+}
+
+/// example-tool detached by Claude Code with nohup: the shell that started it has exited,
+/// and launchd adopted it. The history recorded the shell, version 6500.
+var detachedChain: FakeProcesses {
+    var fake = claudeChain
+    fake.table[700]?.ppid = 1
+    fake.table[700]?.parentVersion = 6500
+    fake.table[650] = nil
+    fake.history[6500] = recordedProcess(650, version: 6500, parentVersion: 600, ppid: 600, started: 65,
+                                         executable: "/bin/zsh", command: "/bin/zsh -c nohup example-tool read TOKEN &")
+    return fake
+}
+
+func warnings(_ report: Report) -> [String] { report.lines.filter { $0.style == .warning }.map(\.text) }
 
 func dialogs(_ findings: [Finding]) -> [Dialog] {
     findings.compactMap { if case .dialog(let dialog) = $0 { dialog } else { nil } }
@@ -693,17 +732,73 @@ enum Tests {
             checkEqual(chain.entries.first?.command, "target/debug/example-tool read TOKEN")
             checkEqual(chain.entries[4].facts?.uid, 0)
             checkEqual(chain.notes, [])
+            checkEqual(chain.gap, nil)
         }
-        test("chain: a parent that has exited ends the chain") {
-            let chain = walkChain(from: 2, in: FakeProcesses(table: [2: FakeProcess(ppid: 3, executable: "/x", command: "x")]))
+        test("chain: a parent that exits while the chain is read ends it, unless the history recorded it") {
+            let fake = FakeProcesses(table: [
+                2: FakeProcess(ppid: 3, executable: "/x", command: "x", parentVersion: 30),
+                1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+            ])
+            let chain = walkChain(from: 2, in: fake)
             checkEqual(chain.entries.map(\.pid), [2, 3])
             checkEqual(chain.entries[1].facts, nil)
-            check(chain.notes.contains { $0.contains("pid 3 has exited") }, "\(chain.notes)")
+            checkEqual(chain.gap, .parentExited(2))
+            var recorded = fake
+            recorded.history[30] = recordedProcess(3, version: 30, parentVersion: 1, executable: "/bin/sh", command: "sh -c x")
+            let rebuilt = walkChain(from: 2, in: recorded)
+            checkEqual(rebuilt.entries.map(\.pid), [2, 3, 1])
+            checkEqual(rebuilt.entries.map(\.exited), [false, true, false])
+            checkEqual(rebuilt.entries[1].command, "sh -c x")
+            checkEqual(rebuilt.gap, nil)
+            checkEqual(rebuilt.rebuilt, 2)
+        }
+        test("chain: past a parent that exited, with the processes the history recorded") {
+            var fake = detachedChain
+            // Another program got the shell's pid since.
+            fake.table[650] = FakeProcess(ppid: 1, started: 90, executable: "/usr/bin/other", command: "other", uniqueID: 9)
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.map(\.pid), [700, 650, 600, 500, 400, 965, 1])
+            checkEqual(chain.entries.map(\.exited), [false, true, false, false, false, false, false])
+            checkEqual(chain.entries[1].command, "/bin/zsh -c nohup example-tool read TOKEN &")
+            checkEqual(chain.entries[1].executable, "/bin/zsh")
+            checkEqual(chain.entries[2].command, "claude")
+            checkEqual(chain.gap, nil)
+            checkEqual(chain.rebuilt, 700)
+            checkEqual(chain.notes, [])
+        }
+        test("chain: a recorded parent that still runs is read from the kernel") {
+            var fake = detachedChain
+            fake.table[650] = FakeProcess(ppid: 600, started: 65, executable: "/bin/zsh", command: "-zsh now", version: 6501, uniqueID: 6_500_000)
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.map(\.pid), [700, 650, 600, 500, 400, 965, 1])
+            checkEqual(chain.entries.map(\.exited), [false, false, false, false, false, false, false])
+            checkEqual(chain.entries[1].command, "-zsh now")
+            checkEqual(chain.rebuilt, nil)
+        }
+        test("chain: a parent that exited without a record leaves a gap") {
+            var fake = detachedChain
+            fake.history = [:]
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.map(\.pid), [700, 1])
+            checkEqual(chain.gap, .parentExited(700))
+            checkEqual(chain.rebuilt, nil)
+            checkEqual(chain.notes, [])
+            // The history saw the shell only after its own parent had exited.
+            var deeper = detachedChain
+            deeper.history[6500]?.identity.parentVersion = 6400
+            deeper.history[6500]?.ppid = 1
+            let cut = walkChain(from: 700, in: deeper)
+            checkEqual(cut.entries.map(\.pid), [700, 650, 1])
+            checkEqual(cut.gap, .parentExited(650))
+            checkEqual(cut.rebuilt, 700)
         }
         test("chain: a loop stops") {
             let chain = walkChain(from: 10, in: FakeProcesses(table: [10: FakeProcess(ppid: 11), 11: FakeProcess(ppid: 10)]))
             checkEqual(chain.entries.map(\.pid), [10, 11])
             check(chain.notes.contains { $0.contains("loops") }, "\(chain.notes)")
+            var history = FakeProcesses(table: [10: FakeProcess(ppid: 1, parentVersion: 50), 1: FakeProcess(ppid: 0)])
+            history.history[50] = recordedProcess(5, version: 50, parentVersion: 50, executable: "/x", command: "x")
+            checkEqual(walkChain(from: 10, in: history).entries.map(\.pid), [10, 5, 1])
         }
         test("chain: a parent younger than its child is called out as a reused pid") {
             let chain = walkChain(from: 20, in: FakeProcesses(table: [
@@ -711,9 +806,15 @@ enum Tests {
             ]))
             check(chain.notes.contains { $0.contains("reused") }, "\(chain.notes)")
         }
-        test("chain: a process whose parent is launchd gets a note") {
-            let chain = walkChain(from: 30, in: FakeProcesses(table: [30: FakeProcess(ppid: 1, started: 5), 1: FakeProcess(ppid: 0, started: 1)]))
-            check(chain.notes.contains { $0.contains("parent of pid 30 is launchd") }, "\(chain.notes)")
+        test("chain: launchd started the program, or the kernel didn't say") {
+            var fake = FakeProcesses(table: [30: FakeProcess(ppid: 1, started: 5), 1: FakeProcess(ppid: 0, started: 1)])
+            checkEqual(walkChain(from: 30, in: fake).gap, .startedByLaunchd(30))
+            checkEqual(walkChain(from: 30, in: fake).notes, [])
+            fake.table[30]?.hidesIdentity = true
+            checkEqual(walkChain(from: 30, in: fake).gap, .unknownParent(30))
+            fake.table[1]?.hidesIdentity = true
+            fake.table[30]?.hidesIdentity = false
+            checkEqual(walkChain(from: 30, in: fake).gap, .unknownParent(30))
         }
     }
 
@@ -967,9 +1068,9 @@ enum Tests {
             check(plainText(unapproved).contains("NOT AN APPROVED BUILD"), plainText(unapproved))
             check(unapproved.lines.contains(Line("Part of macOS:   no  (from the kernel)", .field)))
             check(unapproved.title.hasPrefix("⚠"))
+            // Approval spares the verdict, but launchd started it: nothing shows who asked.
             let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
-            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
-            check(!approved.title.hasPrefix("⚠"))
+            checkEqual(warnings(approved), ["⚠ PROCESS CHAIN NOT CLEAR: " + ChainGap.startedByLaunchd(91311).explanation])
         }
         test("report: a dialog the program draws, from macOS or not") {
             let systemSettings = CodeIdentity(cdhash: "11", valid: true, platform: true)
@@ -996,7 +1097,7 @@ enum Tests {
             let unknown = dialogReport(dialog, chain: chain(nil), approved: approvedList, agents: agents)
             check(unknown.lines.contains { $0.style == .warning && $0.text.contains("COULDN'T SAY") }, plainText(unknown))
             let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
-            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            checkEqual(warnings(approved), ["⚠ PROCESS CHAIN NOT CLEAR: " + ChainGap.startedByLaunchd(4811).explanation])
             check(approved.lines.contains(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field)))
         }
         test("report: a keychain dialog for security, run by Claude Code") {
@@ -1032,7 +1133,7 @@ enum Tests {
             check(plainText(unapproved).contains("NOT AN APPROVED BUILD"), plainText(unapproved))
             checkEqual(unapproved.title, "⚠ Keychain dialog: Google Chrome.app (pid 5)")
             let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
-            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            checkEqual(warnings(approved), ["⚠ PROCESS CHAIN NOT CLEAR: " + ChainGap.startedByLaunchd(5).explanation])
             let hostile = Dialog(timestamp: "", pid: 5, name: "/tmp/a\u{1b}[2J\n==== fake", reason: nil, matchedBy: .nothing, kind: .keychain)
             let escaped = plainText(dialogReport(hostile, chain: Chain(), approved: approvedList, agents: agents))
             check(!escaped.contains("\u{1b}") && !escaped.contains("\n==== fake"), escaped)
@@ -1076,7 +1177,7 @@ enum Tests {
             check(!text.contains("\u{1b}") && !text.contains("\n==== fake"), text)
             check(text.contains(#"Rights asked:    "com.example.app.update", "x\u{1b}[2J\u{a}==== fake""#), text)
             let approved = dialogReport(dialog, chain: chain(approvedBuild), approved: approvedList, agents: agents)
-            check(!approved.lines.contains { $0.style == .warning }, plainText(approved))
+            checkEqual(warnings(approved), ["⚠ PROCESS CHAIN NOT CLEAR: " + ChainGap.startedByLaunchd(5).explanation])
             dialog.rights = nil
             check(plainText(dialogReport(dialog, chain: Chain(), approved: approvedList, agents: agents)).contains("Rights asked:    unreadable"))
             dialog.rights = []
@@ -1148,6 +1249,62 @@ enum Tests {
             check(!text.contains("\u{1b}") && !text.contains("\n==== fake"), text)
             check(text.contains(#""r\u{a}==== fake""#), text)
         }
+        test("report: a detached program that isn't signed gets PROCESS CHAIN NOT CLEAR") {
+            var fake = detachedChain
+            fake.history = [:]
+            let dialog = Dialog(timestamp: "", pid: 700, name: "example-tool", reason: "read TOKEN for app", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            let text = plainText(report)
+            checkEqual(warnings(report), ["⚠ PROCESS CHAIN NOT CLEAR: the parent of pid 700 has exited and the watcher has no record of it, so the chain can't show who started pid 700, for example with nohup."])
+            check(report.lines.contains(Line("Approved build: approved 2026-12-03 12:30 as \(approvedTool)", .plain)), text)
+            check(!text.contains("Note: the parent of pid 700"), "the warning already says it:\n\(text)")
+            check(report.title.hasPrefix("⚠ "), report.title)
+            check(!text.contains("KNOWN AGENT"), text)
+            fake.table[700]?.code = otherBuild
+            let unapproved = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            check(warnings(unapproved).contains { $0.hasPrefix("⚠ NOT AN APPROVED BUILD") }, plainText(unapproved))
+            check(warnings(unapproved).contains { $0.hasPrefix("⚠ PROCESS CHAIN NOT CLEAR") }, plainText(unapproved))
+        }
+        test("report: a detached program that is signed or part of macOS gets a note, no warning") {
+            var fake = detachedChain
+            fake.history = [:]
+            fake.table[700]?.code = chromeBuild
+            fake.table[700]?.executable = chromeClone
+            fake.table[700]?.signature = .success(FileSignature(cdhash: chromeBuild.cdhash, signer: google))
+            let dialog = Dialog(timestamp: "", pid: 700, name: "Google Chrome.app", reason: "fill in your password", matchedBy: .requestID)
+            let signed = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: ApprovedList(), agents: agents)
+            checkEqual(warnings(signed), [])
+            check(signed.lines.contains(Line("Note: " + ChainGap.parentExited(700).explanation, .quiet)), plainText(signed))
+            check(!signed.title.hasPrefix("⚠"), signed.title)
+            fake.table[700]?.code = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            let macOS = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: ApprovedList(), agents: agents)
+            checkEqual(warnings(macOS), [])
+        }
+        test("report: a program detached by Claude Code, rebuilt from the history, is a warning") {
+            let dialog = Dialog(timestamp: "", pid: 700, name: "example-tool", reason: "read TOKEN for app", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 700, in: detachedChain), approved: approvedList, agents: agents)
+            let text = plainText(report)
+            checkEqual(warnings(report), [
+                "⚠ PARENT EXITED: the parent of pid 700 has exited, for example after nohup: the processes marked (exited) are the ones the watcher saw start it.",
+                "    650  /bin/zsh -c nohup example-tool read TOKEN &  (exited)",
+            ])
+            check(report.title.hasPrefix("⚠ "), report.title)
+            check(report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)), text)
+            check(report.lines.contains(Line("    600  claude  ◀ Claude Code", .agent)), text)
+            check(report.lines.contains(Line("    700  target/debug/example-tool read TOKEN", .plain)), text)
+            check(!text.contains("Note: the parent of pid 700"), "the warning already says it:\n\(text)")
+        }
+        test("report: a signed program with a parent that exited gets the warning too") {
+            var fake = detachedChain
+            fake.table[700]?.code = chromeBuild
+            fake.table[700]?.executable = chromeClone
+            fake.table[700]?.signature = .success(FileSignature(cdhash: chromeBuild.cdhash, signer: google))
+            let dialog = Dialog(timestamp: "", pid: 700, name: "Google Chrome.app", reason: "fill in your password", matchedBy: .requestID)
+            let report = dialogReport(dialog, chain: walkChain(from: 700, in: fake), approved: ApprovedList(), agents: agents)
+            check(warnings(report).first?.hasPrefix("⚠ PARENT EXITED: the parent of pid 700") == true, plainText(report))
+            let unanswered = unansweredReport(Request(id: 1, pid: 700, reason: nil, interactive: true), timestamp: "", chain: walkChain(from: 700, in: fake), agents: agents)
+            check(unanswered.lines.contains(Line("Note: " + (walkChain(from: 700, in: fake).rebuiltExplanation ?? ""), .quiet)), plainText(unanswered))
+        }
         test("report: problems are escaped and marked") {
             let report = problemReport("first\nsecond \u{1b}")
             checkEqual(Array(report.lines.dropFirst()), [Line("⚠ first", .warning), Line("  second \\u{1b}", .warning)])
@@ -1183,6 +1340,54 @@ enum Tests {
             checkEqual(file.cdhash, try fileCDHash(me))
             checkEqual(walkChain(from: getpid(), in: LiveProcesses()).entries.first?.signature, .notAppleIssued)
             check((try? fileSignature(fixtures.appendingPathComponent("coreauthd-macos26.ndjson").path)) == nil, "a text file has no signature")
+        }
+        test("live: the kernel gives each process a version, and the version of the one that forked it") {
+            checkEqual(uniqueIdentifierInfoSize, 56)
+            let me = kernelIdentity(getpid())
+            let parent = kernelIdentity(getppid())
+            check(me != nil && parent != nil, "no identity")
+            checkEqual(me?.parentVersion, parent?.version)
+            checkEqual(me?.parentUniqueID, parent?.uniqueID)
+            check(kernelIdentity(1)?.version != nil, "launchd")
+            checkEqual(arguments(getpid()), CommandLine.arguments.joined(separator: " "))
+            checkEqual(arguments(1), nil)
+        }
+        test("live: the history rebuilds the chain of a program whose parent exited") {
+            let history = ProcessHistory()
+            checkEqual(history.start(), nil)
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!"]
+            let output = Pipe()
+            shell.standardOutput = output
+            try shell.run()
+            let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            shell.waitUntilExit()
+            guard let orphan = Int32(printed.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                check(false, "no pid: \(printed)")
+                return
+            }
+            defer { kill(orphan, SIGKILL) }
+            var waited = 0
+            while kernelFacts(orphan)?.ppid != 1, waited < 200 {
+                usleep(10_000)
+                waited += 1
+            }
+            checkEqual(kernelFacts(orphan)?.ppid, 1)
+            let chain = walkChain(from: orphan, in: LiveProcesses(history: history))
+            checkEqual(Array(chain.entries.prefix(3).map(\.exited)), [false, true, false])
+            checkEqual(chain.entries.dropFirst().first?.pid, shell.processIdentifier)
+            // /bin/sh runs the shell /private/var/select/sh points to: the history keeps the last program.
+            check(["/bin/sh", "/bin/bash", "/bin/dash", "/bin/zsh"].contains(chain.entries.dropFirst().first?.executable ?? ""),
+                  "\(String(describing: chain.entries.dropFirst().first?.executable))")
+            checkEqual(chain.entries.dropFirst().first?.command, "/bin/sh -c /bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!")
+            checkEqual(chain.entries.dropFirst(2).first?.pid, getpid())
+            checkEqual(chain.entries.last?.pid, 1)
+            checkEqual(chain.gap, nil)
+            checkEqual(chain.rebuilt, orphan)
+            let unrecorded = walkChain(from: orphan, in: LiveProcesses())
+            checkEqual(unrecorded.entries.map(\.pid), [orphan, 1])
+            checkEqual(unrecorded.gap, .parentExited(orphan))
         }
         let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if FileManager.default.fileExists(atPath: chrome) {

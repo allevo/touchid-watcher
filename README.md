@@ -7,7 +7,8 @@ The name and the reason in the prompt come from the program that asks, so they c
 anything. If a coding agent runs under your macOS user, the prompt doesn't tell you
 whether the agent made the request. For each prompt, touchid-watcher opens a window in the
 top right corner of the screen with the process that asked and its parent processes, up
-to launchd.
+to launchd. A parent that has exited, for example after `nohup my-tool &`, still appears
+in red, marked `(exited)`, under a PARENT EXITED warning, if the watcher saw it run.
 
 If a prompt appears and no window opens, deny the prompt. Unlocking the screen with Touch
 ID is the one case that never opens a window.
@@ -20,7 +21,7 @@ an administrator password.
 ```sh
 make test      # unit tests, no prompts
 make install   # builds, then copies the files with sudo
-make e2e       # opens three real prompts; deny or cancel them
+make e2e       # opens four real prompts; deny or cancel them
 ```
 
 The watcher starts at login and writes to `~/Library/Logs/touchid-watcher.log`. Run
@@ -35,6 +36,11 @@ make approve FILE=path/to/program
 ```
 
 Each rebuild needs a new approval.
+
+The window also shows a red warning when the chain can't show who started a program that
+isn't part of macOS or signed with a Developer ID or Mac App Store certificate: launchd
+started it, or one of its parents exited before the watcher saw it run. Approving the
+build doesn't remove this warning.
 
 `make status` shows if the watcher is running. `make uninstall` removes it and keeps the
 log and the list of approved builds.
@@ -60,9 +66,15 @@ log and the list of approved builds.
   Example: `DYLD_INSERT_LIBRARIES=evil.dylib ./my-tool` runs with the approved hash.
 - `make install` installs the code in this folder as it is when you run it.
   Example: if an agent edited `touchid-watcher.swift`, you install the edited version.
-- When a parent process exits, the chain stops at launchd and doesn't show who started
-  the program.
-  Example: a program started with `nohup my-tool &` or `open`.
+- The watcher shows a parent that exited only if it saw that parent run.
+  Example: `nohup my-tool &` run before the watcher started or restarted shows a chain that
+  stops at launchd.
+- The chain can't show who asked launchd to start a program.
+  Example: an agent runs `open MyApp.app`, and launchd is the only parent shown.
+- When the chain can't show who started a program that is part of macOS or signed, the
+  window shows only a note.
+  Example: an agent runs `open` on an app signed with a Developer ID, and the window shows
+  no warning.
 - A program can ask another program to run a command for it.
   Example: an agent uses AppleScript to make Terminal run a command, and the chain looks
   like you typed it.

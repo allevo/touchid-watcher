@@ -760,6 +760,96 @@ struct ProcessFacts: Equatable {
     var uid: uid_t
     /// Seconds since 1970, from the kernel.
     var started: Double
+    /// Nil when the kernel didn't say.
+    var identity: KernelIdentity? = nil
+}
+
+/// How the kernel tells processes apart, from proc_pidinfo's PROC_PIDUNIQIDENTIFIERINFO,
+/// which Apple leaves out of the SDK's headers.
+struct KernelIdentity: Equatable {
+    /// Never given to another process while macOS runs, and kept when the process runs
+    /// another program.
+    var uniqueID: UInt64
+    /// Changes each time the process runs another program (exec).
+    var version: Int32
+    /// The version of the process that forked this one, at that moment. Unlike the parent
+    /// pid, it stays the same when that process exits and launchd adopts this one.
+    var parentVersion: Int32
+    /// The unique id of the parent. An exec after the parent exited makes it launchd's, so
+    /// it can't tell who forked the process.
+    var parentUniqueID: UInt64
+}
+
+/// xnu's struct proc_uniqidentifierinfo.
+private struct UniqueIdentifierInfo {
+    var uuid: (UInt64, UInt64) = (0, 0)
+    var uniqueID: UInt64 = 0
+    var parentUniqueID: UInt64 = 0
+    var version: Int32 = 0
+    var originalParentVersion: Int32 = 0
+    var reserved: (UInt64, UInt64) = (0, 0)
+}
+private let procPidUniqueIdentifierInfo: Int32 = 17
+let uniqueIdentifierInfoSize = MemoryLayout<UniqueIdentifierInfo>.size
+
+func kernelIdentity(_ pid: Int32) -> KernelIdentity? {
+    var info = UniqueIdentifierInfo()
+    let size = Int32(MemoryLayout<UniqueIdentifierInfo>.size)
+    guard proc_pidinfo(pid, procPidUniqueIdentifierInfo, 0, &info, size) == size else { return nil }
+    return KernelIdentity(uniqueID: info.uniqueID, version: info.version, parentVersion: info.originalParentVersion,
+                          parentUniqueID: info.parentUniqueID)
+}
+
+func kernelFacts(_ pid: Int32) -> ProcessFacts? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
+    let start = info.kp_proc.p_un.__p_starttime
+    return ProcessFacts(
+        ppid: info.kp_eproc.e_ppid, uid: info.kp_eproc.e_ucred.cr_uid,
+        started: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000, identity: kernelIdentity(pid))
+}
+
+func executablePath(_ pid: Int32) -> String? {
+    var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+    return String(cString: buffer)
+}
+
+/// A process's command line, as ps shows it. The kernel gives it only for your own
+/// processes, and each process can rewrite its own.
+func arguments(_ pid: Int32) -> String? {
+    var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+    var size = 0
+    guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+    var buffer = [UInt8](repeating: 0, count: size)
+    guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return nil }
+    let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+    var index = 4
+    while index < size, buffer[index] != 0 { index += 1 }  // the executable's path
+    while index < size, buffer[index] == 0 { index += 1 }
+    var parts: [String] = []
+    while parts.count < argc, index < size {
+        let end = buffer[index..<size].firstIndex(of: 0) ?? size
+        parts.append(String(decoding: buffer[index..<end], as: UTF8.self))
+        index = end + 1
+    }
+    let line = parts.joined(separator: " ")
+    return line.count > 4096 ? String(line.prefix(4096)) + "…" : line
+}
+
+/// A process as the history recorded it while it ran.
+struct RecordedProcess: Equatable {
+    var pid: Int32
+    var ppid: Int32
+    var uid: uid_t
+    var started: Double
+    /// As the kernel gave it when the history first saw the process.
+    var identity: KernelIdentity
+    /// The program it ran last, and its command line then.
+    var executable: String?
+    var command: String?
 }
 
 /// The code a process runs, as the kernel checks it.
@@ -807,6 +897,8 @@ protocol ProcessSource {
     func commandLines(_ pids: [Int32]) -> [Int32: String]
     func code(_ pid: Int32) -> CodeIdentity?
     func signature(_ executable: String) -> Result<FileSignature, Error>
+    /// The process that had this version, as the history recorded it, even if it has exited.
+    func recorded(version: Int32) -> RecordedProcess?
 }
 
 func hex(_ bytes: some Sequence<UInt8>) -> String {
@@ -823,6 +915,12 @@ private let csValid: UInt32 = 0x1
 private let csPlatformBinary: UInt32 = 0x0400_0000
 
 struct LiveProcesses: ProcessSource {
+    /// Nil where nothing records processes, as in --demo: a chain then stops where a
+    /// parent has exited.
+    var history: ProcessHistory? = nil
+
+    func recorded(version: Int32) -> RecordedProcess? { history?.process(version: version) }
+
     func code(_ pid: Int32) -> CodeIdentity? {
         guard let csops else { return nil }
         var hash = [UInt8](repeating: 0, count: 20)
@@ -833,22 +931,9 @@ struct LiveProcesses: ProcessSource {
         return CodeIdentity(cdhash: hex(hash), valid: status & csValid != 0, platform: status & csPlatformBinary != 0)
     }
 
-    func facts(_ pid: Int32) -> ProcessFacts? {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        let start = info.kp_proc.p_un.__p_starttime
-        return ProcessFacts(
-            ppid: info.kp_eproc.e_ppid, uid: info.kp_eproc.e_ucred.cr_uid,
-            started: Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000)
-    }
+    func facts(_ pid: Int32) -> ProcessFacts? { kernelFacts(pid) }
 
-    func executable(_ pid: Int32) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        return String(cString: buffer)
-    }
+    func executable(_ pid: Int32) -> String? { executablePath(pid) }
 
     func commandLines(_ pids: [Int32]) -> [Int32: String] {
         // ps is setuid root, so it can read the arguments of root's processes (login,
@@ -940,52 +1025,311 @@ struct ChainEntry: Equatable {
     var code: CodeIdentity?
     /// Read for the first process only, unless it is part of macOS.
     var signature: Signature?
+    /// The process has exited: what the entry shows is what the history recorded while it ran.
+    var exited = false
+}
+
+/// Why a chain can't show who started a process.
+enum ChainGap: Equatable {
+    /// launchd started the program that asked, so nothing shows who asked launchd to.
+    case startedByLaunchd(Int32)
+    /// The process's parent exited, and the history has no record of it.
+    case parentExited(Int32)
+    /// The process's parent is launchd, and the kernel didn't say if launchd started it or
+    /// adopted it after its parent exited.
+    case unknownParent(Int32)
+
+    var explanation: String {
+        switch self {
+        case .startedByLaunchd(let pid):
+            "launchd started pid \(pid), so the chain can't show who asked launchd to start it, for example with open or launchctl."
+        case .parentExited(let pid):
+            "the parent of pid \(pid) has exited and the watcher has no record of it, so the chain can't show who started pid \(pid), for example with nohup."
+        case .unknownParent(let pid):
+            "the parent of pid \(pid) is launchd, and the kernel didn't say if launchd started it or adopted it after its parent exited."
+        }
+    }
 }
 
 struct Chain: Equatable {
     var entries: [ChainEntry] = []
     var notes: [String] = []
+    var gap: ChainGap? = nil
+    /// The process whose parent had exited: from that parent up, the chain shows what the
+    /// history recorded, marked (exited).
+    var rebuilt: Int32? = nil
+
+    var rebuiltExplanation: String? {
+        rebuilt.map { "the parent of pid \($0) has exited, for example after nohup: the processes marked (exited) are the ones the watcher saw start it." }
+    }
 }
 
-/// The process, its parent, and so on up to launchd (PID 1).
+/// The process, its parent, and so on up to launchd (PID 1). Where a parent has exited, the
+/// chain goes on with the processes the history recorded while they ran.
 func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> Chain {
+    enum Step {
+        case live(Int32)
+        /// The parent of `child` exited: look it up in the history by its version.
+        case recorded(version: Int32, child: Int32)
+    }
     var chain = Chain()
-    var pid = start
-    var seen: Set<Int32> = []
-    while true {
-        guard !seen.contains(pid), chain.entries.count < limit else {
-            chain.notes.append("The chain loops or is too long, so it stops at pid \(pid).")
+    var step = Step.live(start)
+    var seenPids: Set<Int32> = []
+    var seenVersions: Set<Int32> = []
+    // launchd never runs another program, so its version stays the same.
+    let launchd = source.facts(1)?.identity?.version
+    walk: while true {
+        guard chain.entries.count < limit else {
+            chain.notes.append("The chain is too long, so it stops after \(limit) processes.")
             break
         }
-        seen.insert(pid)
-        let facts = source.facts(pid)
-        if let child = chain.entries.last, let childStarted = child.facts?.started,
-           let started = facts?.started, started > childStarted {
-            chain.notes.append("pid \(pid) started after its child \(child.pid), so the pid was probably reused: from pid \(pid) up, these are not the real ancestors.")
-        }
-        var entry = ChainEntry(pid: pid, facts: facts, executable: source.executable(pid))
-        if chain.entries.isEmpty {
-            entry.code = source.code(pid)
-            if entry.code?.platform != true {
-                entry.signature = runningSignature(code: entry.code, file: entry.executable.map(source.signature))
+        switch step {
+        case .live(let pid):
+            guard seenPids.insert(pid).inserted else {
+                chain.notes.append("The chain loops, so it stops at pid \(pid).")
+                break walk
+            }
+            let facts = source.facts(pid)
+            if facts == nil, let child = chain.entries.last, let version = child.facts?.identity?.parentVersion,
+               source.recorded(version: version) != nil {
+                // The parent exited while the chain was read.
+                step = .recorded(version: version, child: child.pid)
+                continue
+            }
+            if let child = chain.entries.last, let childStarted = child.facts?.started,
+               let started = facts?.started, started > childStarted {
+                chain.notes.append("pid \(pid) started after its child \(child.pid), so the pid was probably reused: from pid \(pid) up, these are not the real ancestors.")
+            }
+            var entry = ChainEntry(pid: pid, facts: facts, executable: source.executable(pid))
+            if chain.entries.isEmpty {
+                entry.code = source.code(pid)
+                if entry.code?.platform != true {
+                    entry.signature = runningSignature(code: entry.code, file: entry.executable.map(source.signature))
+                }
+            }
+            chain.entries.append(entry)
+            guard let facts else {
+                if let child = chain.entries.dropLast().last {
+                    chain.gap = chain.gap ?? .parentExited(child.pid)
+                } else {
+                    chain.notes.append("pid \(pid) has exited, so the chain stops there.")
+                }
+                break walk
+            }
+            if pid <= 1 { break walk }
+            guard facts.ppid == 1 else {
+                step = .live(facts.ppid)
+                continue
+            }
+            switch (facts.identity?.parentVersion, launchd) {
+            case let (parent?, launchd?) where parent == launchd:
+                if pid == start { chain.gap = chain.gap ?? .startedByLaunchd(pid) }
+                step = .live(1)
+            case let (parent?, _?):
+                step = .recorded(version: parent, child: pid)
+            default:
+                chain.gap = chain.gap ?? .unknownParent(pid)
+                step = .live(1)
+            }
+        case .recorded(let version, let child):
+            guard seenVersions.insert(version).inserted, let record = source.recorded(version: version) else {
+                chain.gap = chain.gap ?? .parentExited(child)
+                step = .live(1)
+                continue
+            }
+            if source.facts(record.pid)?.identity?.uniqueID == record.identity.uniqueID {
+                step = .live(record.pid)
+                continue
+            }
+            chain.rebuilt = chain.rebuilt ?? child
+            chain.entries.append(ChainEntry(
+                pid: record.pid,
+                facts: ProcessFacts(ppid: record.ppid, uid: record.uid, started: record.started, identity: record.identity),
+                executable: record.executable, command: record.command, exited: true))
+            let parent = record.identity.parentVersion
+            if parent == launchd {
+                step = .live(1)
+            } else if record.ppid != 1, source.facts(record.ppid)?.identity?.uniqueID == record.identity.parentUniqueID {
+                // Its parent still runs: the history recorded it while that parent was its parent.
+                step = .live(record.ppid)
+            } else {
+                step = .recorded(version: parent, child: record.pid)
             }
         }
-        chain.entries.append(entry)
-        guard let facts else {
-            chain.notes.append("pid \(pid) has exited, so the chain stops there.")
-            break
-        }
-        if pid <= 1 { break }
-        pid = facts.ppid
     }
-    let commands = source.commandLines(chain.entries.map(\.pid))
-    for index in chain.entries.indices {
+    let commands = source.commandLines(chain.entries.filter { !$0.exited }.map(\.pid))
+    for index in chain.entries.indices where !chain.entries[index].exited {
         chain.entries[index].command = commands[chain.entries[index].pid]
     }
-    if start != 1, chain.entries.count == 2, chain.entries[1].pid == 1 {
-        chain.notes.append("The parent of pid \(start) is launchd: whoever started it has exited or detached it, or launchd started it itself. The chain can't show who.")
-    }
     return chain
+}
+
+// MARK: - Process history
+
+/// The processes the watcher has seen run, so that a chain can go on past a parent that
+/// has exited: kqueue tells it about each fork, exec and exit, and it keeps an exited
+/// process while a running one descends from it. Only in memory: in a file you can write,
+/// a program could hide who started it.
+final class ProcessHistory {
+    private struct Record {
+        var process: RecordedProcess
+        /// Each program the process ran has its own version.
+        var versions: [Int32] = []
+        /// When it exited, in seconds since 1970.
+        var exited: Double?
+    }
+
+    private let queue = DispatchQueue(label: "touchid-watcher.history", qos: .userInteractive)
+    private var kq: Int32 = -1
+    private var events: DispatchSourceRead?
+    private var timer: DispatchSourceTimer?
+    private var records: [UInt64: Record] = [:]
+    private var byVersion: [Int32: UInt64] = [:]
+    private var byPid: [Int32: UInt64] = [:]
+    private var sweeps = 0
+
+    /// Records the processes running now, then follows them and every new one. Returns
+    /// why it can't, if it can't.
+    func start() -> String? {
+        queue.sync {
+            guard kq < 0 else { return nil }
+            guard kernelIdentity(getpid()) != nil else {
+                return "The kernel doesn't give process versions (proc_pidinfo flavor \(procPidUniqueIdentifierInfo)), so a chain stops where a parent has exited."
+            }
+            kq = kqueue()
+            guard kq >= 0 else {
+                return "The watcher can't follow processes (kqueue: \(String(cString: strerror(errno)))), so a chain stops where a parent has exited."
+            }
+            sweep()
+            let events = DispatchSource.makeReadSource(fileDescriptor: kq, queue: queue)
+            events.setEventHandler { [weak self] in self?.drain() }
+            events.resume()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 2, repeating: 2)
+            timer.setEventHandler { [weak self] in self?.sweep() }
+            timer.resume()
+            self.events = events
+            self.timer = timer
+            return nil
+        }
+    }
+
+    func process(version: Int32) -> RecordedProcess? {
+        queue.sync {
+            drain()
+            return byVersion[version].flatMap { records[$0]?.process }
+        }
+    }
+
+    /// Watches the process, and records it if it is new. Returns its unique id.
+    @discardableResult
+    private func watch(_ pid: Int32) -> UInt64? {
+        if let known = byPid[pid], kernelIdentity(pid)?.uniqueID == known { return known }
+        // Registers before reading, so that a fork or exec right after the read still notifies.
+        guard register(pid, as: 0), let identity = kernelIdentity(pid), let facts = kernelFacts(pid) else { return nil }
+        _ = register(pid, as: identity.uniqueID)
+        if records[identity.uniqueID] == nil {
+            records[identity.uniqueID] = Record(process: RecordedProcess(
+                pid: pid, ppid: facts.ppid, uid: facts.uid, started: facts.started, identity: identity,
+                executable: executablePath(pid), command: arguments(pid)))
+        }
+        remember(identity.version, of: identity.uniqueID)
+        byPid[pid] = identity.uniqueID
+        return identity.uniqueID
+    }
+
+    private func register(_ pid: Int32, as id: UInt64) -> Bool {
+        var change = kevent(
+            ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: UInt32(NOTE_FORK) | UInt32(NOTE_EXEC) | UInt32(NOTE_EXIT), data: 0, udata: UnsafeMutableRawPointer(bitPattern: UInt(id)))
+        return kevent(kq, &change, 1, nil, 0, nil) == 0
+    }
+
+    private func remember(_ version: Int32, of id: UInt64) {
+        guard records[id] != nil, byVersion[version] == nil else { return }
+        byVersion[version] = id
+        records[id]?.versions.append(version)
+    }
+
+    private func drain() {
+        guard kq >= 0 else { return }
+        var list = Array(repeating: kevent(ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: nil), count: 64)
+        var noWait = timespec()
+        while true {
+            let count = Int(kevent(kq, nil, 0, &list, Int32(list.count), &noWait))
+            guard count > 0 else { return }
+            for event in list[..<count] { handle(event) }
+            if count < list.count { return }
+        }
+    }
+
+    private func handle(_ event: kevent) {
+        let pid = Int32(event.ident)
+        let id = UInt64(UInt(bitPattern: event.udata))
+        if event.fflags & UInt32(NOTE_EXEC) != 0, let identity = kernelIdentity(pid), identity.uniqueID == id {
+            remember(identity.version, of: id)
+            records[id]?.process.executable = executablePath(pid)
+            records[id]?.process.command = arguments(pid)
+        }
+        if event.fflags & UInt32(NOTE_FORK) != 0 {
+            for child in childPids(pid) {
+                guard let childID = watch(child), let identity = records[childID]?.process.identity else { continue }
+                // Its parent version is this process's version when it forked: the process may
+                // have run another program before the history read its version.
+                if id != 0, identity.parentUniqueID == id { remember(identity.parentVersion, of: id) }
+            }
+        }
+        if event.fflags & UInt32(NOTE_EXIT) != 0 { exited(id) }
+    }
+
+    private func exited(_ id: UInt64) {
+        guard let record = records[id], record.exited == nil else { return }
+        records[id]?.exited = Date().timeIntervalSince1970
+        if byPid[record.process.pid] == id { byPid[record.process.pid] = nil }
+    }
+
+    /// Records any process the events missed, and the exits they missed.
+    private func sweep() {
+        var running: Set<UInt64> = []
+        for pid in allPids() where pid > 0 {
+            if let id = watch(pid) { running.insert(id) }
+        }
+        for (id, record) in records where record.exited == nil && !running.contains(id) { exited(id) }
+        sweeps += 1
+        if sweeps % 15 == 0 { prune() }
+    }
+
+    /// Forgets the processes that exited over 30 s ago and that no running process descends from.
+    private func prune() {
+        var keep: Set<UInt64> = []
+        for (id, record) in records where record.exited == nil {
+            var next: UInt64? = id
+            while let current = next, keep.insert(current).inserted {
+                next = records[current].flatMap { byVersion[$0.process.identity.parentVersion] }
+            }
+        }
+        let before = Date().timeIntervalSince1970 - 30
+        for (id, record) in records where !keep.contains(id) && (record.exited ?? .infinity) < before {
+            for version in record.versions where byVersion[version] == id { byVersion[version] = nil }
+            records[id] = nil
+        }
+    }
+
+    private func allPids() -> [Int32] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [] }
+        var pids = [Int32](repeating: 0, count: Int(count) + 64)
+        let found = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size))
+        return Array(pids.prefix(Int(max(found, 0))))
+    }
+
+    private func childPids(_ pid: Int32) -> [Int32] {
+        let count = proc_listchildpids(pid, nil, 0)
+        guard count > 0 else { return [] }
+        var pids = [Int32](repeating: 0, count: Int(count) + 64)
+        let found = proc_listchildpids(pid, &pids, Int32(pids.count * MemoryLayout<Int32>.size))
+        return Array(pids.prefix(Int(max(found, 0))))
+    }
 }
 
 // MARK: - Approved builds
@@ -1149,9 +1493,11 @@ struct Assessment: Equatable {
     /// says who made the program, not that it is safe: it only spares the red warning.
     var signer: Signer?
     var agents: [AgentInChain]
+    /// Part of macOS, or signed with an Apple-issued certificate.
+    var signed: Bool { partOfMacOS || signer != nil }
     /// Not part of macOS, not signed with an Apple-issued certificate and not an approved
     /// build, or the kernel couldn't say.
-    var unapproved: Bool { !partOfMacOS && signer == nil && approval == nil }
+    var unapproved: Bool { !signed && approval == nil }
 }
 
 func agentsInChain(_ chain: Chain, _ agents: [KnownAgent]) -> [AgentInChain] {
@@ -1306,13 +1652,24 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
         lines.append(Line("Approved build: approved \(visible(approval.approved)) as \(visible(approval.path))", .plain))
         verdict = true
     }
+    // A signed program gets only a note: programs signed with a Developer ID often detach.
+    let unclear = chain.gap != nil && !assessment.signed
+    if unclear, let gap = chain.gap {
+        lines.append(Line("⚠ PROCESS CHAIN NOT CLEAR: \(gap.explanation)", .warning))
+        verdict = true
+    }
+    if let rebuilt = chain.rebuiltExplanation {
+        lines.append(Line("⚠ PARENT EXITED: \(rebuilt)", .warning))
+        verdict = true
+    }
     for agent in assessment.agents {
         lines.append(Line("⚠ KNOWN AGENT IN CHAIN: \(visible(agent.name)), pid \(agent.pid)", .agent))
     }
     if verdict || !assessment.agents.isEmpty { lines.append(Line("", .plain)) }
     lines.append(Line("Process chain (the program that asked first, then who started it):", .field))
-    lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents)
-    let alarm = forAnother || assessment.unapproved || approved.problem != nil || !assessment.agents.isEmpty ? "⚠ " : ""
+    lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents, gapShown: unclear, rebuiltShown: true)
+    let alarm = forAnother || assessment.unapproved || unclear || chain.rebuilt != nil || approved.problem != nil
+        || !assessment.agents.isEmpty ? "⚠ " : ""
     let fileName = { (path: String) in (path as NSString).lastPathComponent }
     let name = (dialog.kind == .touchID ? dialog.name : dialog.name.map(fileName)) ?? caller?.executable.map(fileName) ?? "?"
     return Report(title: "\(alarm)\(dialog.kind.shortName): \(visible(name)) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
@@ -1405,14 +1762,17 @@ func commandShowsExecutable(_ command: String?, _ executable: String?) -> Bool {
 }
 
 /// The chain, one process per line; `flagged` marks the process that asked in red.
-func chainLines(_ chain: Chain, flagged: Int32?, agents: [AgentInChain]) -> [Line] {
+/// Processes that have exited are red too. `gapShown` and `rebuiltShown` say a warning above
+/// already explains the chain's gap, or the parents that exited.
+func chainLines(_ chain: Chain, flagged: Int32?, agents: [AgentInChain], gapShown: Bool = false, rebuiltShown: Bool = false) -> [Line] {
     var lines: [Line] = []
     for entry in chain.entries {
         let agent = agents.first { $0.pid == entry.pid }
-        let style: Style = entry.pid == flagged ? .warning : agent != nil ? .agent : .plain
+        let style: Style = entry.pid == flagged && !entry.exited ? .warning : agent != nil ? .agent : entry.exited ? .warning : .plain
         let pid = String(entry.pid)
         var text = String(repeating: " ", count: max(0, 7 - pid.count)) + pid + "  "
         text += entry.command.map(visible) ?? "(command line unreadable)"
+        if entry.exited { text += "  (exited)" }
         if let uid = entry.facts?.uid, uid != getuid() { text += "  [\(visible(userName(uid)))]" }
         if let agent { text += "  ◀ \(visible(agent.name))" }
         lines.append(Line(text, style))
@@ -1422,6 +1782,8 @@ func chainLines(_ chain: Chain, flagged: Int32?, agents: [AgentInChain]) -> [Lin
         }
     }
     for note in chain.notes { lines.append(Line("Note: \(note)", .quiet)) }
+    if let rebuilt = chain.rebuiltExplanation, !rebuiltShown { lines.append(Line("Note: \(rebuilt)", .quiet)) }
+    if let gap = chain.gap, !gapShown { lines.append(Line("Note: \(gap.explanation)", .quiet)) }
     return lines
 }
 
@@ -1445,7 +1807,8 @@ final class Watcher {
     private let agents = builtInAgents()
     private let deliver: Deliver
     private let dismiss: Dismiss
-    private let processes = LiveProcesses()
+    private let history = ProcessHistory()
+    private let processes: LiveProcesses
     private var stream: Process?
     private var buffer = Data()
     private var stoppedAt: Date?
@@ -1455,9 +1818,14 @@ final class Watcher {
     init(deliver: @escaping Deliver, dismiss: @escaping Dismiss) {
         self.deliver = deliver
         self.dismiss = dismiss
+        processes = LiveProcesses(history: history)
     }
 
     func start() {
+        // Before the log stream, so the history knows the processes that will ask.
+        if let problem = history.start() {
+            queue.async { self.report(.problem(key: "history", text: problem)) }
+        }
         queue.async { self.launch() }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: 1)
