@@ -24,10 +24,6 @@ A password can also reach macOS without a macOS dialog, and each way opens a win
   This window always has a red PASSWORD WITHOUT A DIALOG warning: the program knew the
   password.
 
-macOS's own programs check your password too, unasked, several times a day, such as
-`appleaccountd` and `cdpd` for your Apple Account and iCloud Keychain. Their checks get a
-line in the log and no window.
-
 ## Install
 
 You need macOS 26 (tested on Darwin 25.6), Swift from Xcode or the Command Line Tools, and

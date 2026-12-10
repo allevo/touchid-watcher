@@ -1960,7 +1960,8 @@ func delivery(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents: [K
 /// authorizationhost, SecurityAgent and coreauthd check the ones typed into the dialogs that
 /// get windows, and a password a program hands authd gets one too; loginwindow checks the
 /// lock screen's. appleaccountd and cdpd check the password they keep for your Apple Account
-/// and iCloud Keychain, unasked, several times a day. Their checks get a line in the log.
+/// and iCloud Keychain, unasked, several times a day. akd checks it each time the Mac locks or
+/// unlocks, and filevaultd as you unlock it. Their checks get a line in the log.
 let macOSPasswordCheckers = [
     (name: "authd", path: "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/authd.xpc/Contents/MacOS/authd"),
     (name: "authorizationhost", path: "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/authorizationhost.bundle/Contents/MacOS/authorizationhost"),
@@ -1969,6 +1970,8 @@ let macOSPasswordCheckers = [
     (name: "loginwindow", path: loginwindowPath),
     (name: "appleaccountd", path: "/usr/libexec/appleaccountd"),
     (name: "cdpd", path: "/System/Library/PrivateFrameworks/CoreCDP.framework/Versions/A/Resources/cdpd"),
+    (name: "akd", path: "/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd"),
+    (name: "filevaultd", path: "/usr/libexec/filevaultd"),
 ]
 
 /// The name of the program in `macOSPasswordCheckers` that the process checking the password
