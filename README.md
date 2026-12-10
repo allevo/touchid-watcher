@@ -1,7 +1,7 @@
 # touchid-watcher
 
 touchid-watcher shows which process asked macOS for a Touch ID, password or keychain
-prompt.
+prompt, and which process had macOS check your password without one.
 
 The name and the reason in the prompt come from the program that asks, so they can say
 anything. If a coding agent runs under your macOS user, the prompt doesn't tell you
@@ -13,6 +13,21 @@ in red, marked `(exited)`, under a PARENT EXITED warning, if the watcher saw it 
 If a prompt appears and no window opens, deny the prompt. Unlocking the screen with Touch
 ID is the one case that never opens a window.
 
+A password can also reach macOS without a macOS dialog, and each way opens a window too:
+
+- `sudo` asks for it in the terminal. The window opens with the prompt and closes when
+  sudo checks the password or exits.
+- A program reads it itself, in a terminal or a window of its own, and has macOS check it.
+  Example: `dscl . -authonly user password`, or `su`.
+- A program gives it to macOS with its request for administrator rights. Example:
+  `do shell script … user name … password … with administrator privileges` in AppleScript.
+  This window always has a red PASSWORD WITHOUT A DIALOG warning: the program knew the
+  password.
+
+macOS's own programs check your password too, unasked, several times a day, such as
+`appleaccountd` and `cdpd` for your Apple Account and iCloud Keychain. Their checks get a
+line in the log and no window.
+
 ## Install
 
 You need macOS 26 (tested on Darwin 25.6), Swift from Xcode or the Command Line Tools, and
@@ -21,7 +36,8 @@ an administrator password.
 ```sh
 make test      # unit tests, no prompts
 make install   # builds, then copies the files with sudo
-make e2e       # opens four real prompts; deny or cancel them
+make e2e       # opens four real prompts; deny or cancel them. Then checks a wrong
+               # password for the nobody account three ways, with no prompt
 ```
 
 The watcher starts at login and writes to `~/Library/Logs/touchid-watcher.log`. Run
@@ -60,8 +76,16 @@ program.
 
 ## Limits
 
-- The watcher only sees Touch ID, keychain and administrator password prompts from macOS.
-  Example: `sudo` asking for your password in the terminal gets no window.
+- The watcher sees a password a program reads itself only when the program has macOS
+  check it.
+  Example: a fake dialog that sends your password elsewhere gets no window.
+- The watcher sees sudo's prompt through a line that `pam_smartcard` logs before it. With a
+  smart card paired, or without `pam_smartcard` in `/etc/pam.d/sudo`, sudo gets a window
+  only once it checks the password typed. Other terminal prompts, such as `su` or `ssh`,
+  always work this way.
+- Unlocking a keychain with a password a program gives gets no window: macOS doesn't log
+  which program did it.
+  Example: `security unlock-keychain -p password`.
 - Programs signed with a Developer ID never get the red warning, even if Apple revoked the
   certificate, and anyone can buy a Developer ID.
   Example: an agent runs its own script with the signed Python from python.org.

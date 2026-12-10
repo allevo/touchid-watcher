@@ -1,11 +1,12 @@
 // touchid-watcher: each time macOS shows a Touch ID, password, keychain access or
 // authorization dialog, opens a window showing which process asked for it and the chain of
-// processes that started it, so you can judge whether to approve. It only shows evidence:
-// it never approves or denies.
+// processes that started it, so you can judge whether to approve. It does the same when sudo
+// asks for your password in a terminal, and when a process has macOS check a password that
+// it read itself, with no dialog. It only shows evidence: it never approves or denies.
 //
-// It reads coreauthd's, securityd's and authd's log messages, which Apple doesn't document
-// and may change in any macOS update. When it meets one it doesn't understand, it says so
-// in a window instead of going quiet.
+// It reads coreauthd's, securityd's, authd's, opendirectoryd's and sudo's log messages, which
+// Apple doesn't document and may change in any macOS update. When it meets one it doesn't
+// understand, it says so in a window instead of going quiet.
 //
 // What it trusts lives where a program running as you can't change it: the kernel's facts
 // about each process, this binary and the list of approved builds, owned by root, and
@@ -25,9 +26,11 @@ let installedPath = "/usr/local/bin/touchid-watcher"
 /// Selects coreauthd's messages about requests, dialog names and dialogs shown and closed;
 /// securityd's about the dialogs it has SecurityAgent show and close: the keychain's
 /// "allow access" prompt, and any dialog at all; and authd's about the authorization
-/// requests it receives, the dialogs it has SecurityAgent show for them, and their end.
-/// Apple's logging profiles for com.apple.securityd and com.apple.Authorization make these
-/// messages public, so the programs' paths are readable too.
+/// requests it receives, the dialogs it has SecurityAgent show for them, their end, and the
+/// passwords programs hand it; opendirectoryd's about the processes that have it check a
+/// password; and sudo's just before it asks for one in the terminal. Apple's logging profiles
+/// for com.apple.securityd and com.apple.Authorization make these messages public, so the
+/// programs' paths are readable too.
 let logPredicate = """
     (process == "coreauthd" AND subsystem == "com.apple.LocalAuthentication" AND (\
     eventMessage BEGINSWITH "showing UI:" OR eventMessage BEGINSWITH "evaluateACL:" OR \
@@ -40,11 +43,18 @@ let logPredicate = """
     eventMessage BEGINSWITH "\(authorizationRequestPrefix)" OR \
     (eventMessage BEGINSWITH "\(mechanismPrefix)" AND eventMessage CONTAINS "\(mechanismInfix)") OR \
     eventMessage BEGINSWITH "\(authorizedPrefix)" OR eventMessage BEGINSWITH "\(notAuthorizedPrefix)" OR \
-    eventMessage BEGINSWITH "\(evaluationFailedPrefix)"))
+    eventMessage BEGINSWITH "\(evaluationFailedPrefix)" OR \
+    (eventMessage BEGINSWITH "\(checkpwFailedPrefix)" AND eventMessage CONTAINS "\(checkpwFailedInfix)") OR \
+    eventMessage BEGINSWITH "\(checkpwSucceededPrefix)")) OR \
+    (process == "opendirectoryd" AND subsystem == "com.apple.opendirectoryd" AND category == "session" AND \
+    eventMessage BEGINSWITH "\(directoryRequestPrefix)" AND (\
+    \(passwordCheckRequests.map { "eventMessage CONTAINS \" \($0)\(directoryRequestInfix)\"" }.joined(separator: " OR ")))) OR \
+    (process == "sudo" AND eventMessage BEGINSWITH "\(sudoPromptPrefix)" AND eventMessage ENDSWITH "\(sudoPromptSuffix)")
     """
 
 /// The log level `log stream` must show: authd names the process that asked for an
-/// authorization only at the info level, which macOS streams but doesn't keep on disk.
+/// authorization, and opendirectoryd the process that has it check a password, only at the
+/// info level, which macOS streams but doesn't keep on disk.
 let logLevel = "info"
 
 /// coreauthd's dialog for a request has closed: approved, denied, cancelled or withdrawn.
@@ -66,6 +76,25 @@ let mechanismInfix = ": running mechanism "
 let authorizedPrefix = "Succeeded authorizing right "
 let notAuthorizedPrefix = "Failed to authorize right "
 let evaluationFailedPrefix = "Evaluate cancelled or failed "
+/// authd checked a user name and password that the program put in its request itself: it
+/// shows no dialog for those. Logged only for such passwords, never for one typed into a dialog.
+let checkpwFailedPrefix = "engine "
+let checkpwFailedInfix = ": checkpw() returned "
+let checkpwSucceededPrefix = "checkpw() succeeded, creating credential for user "
+/// opendirectoryd received a request from the process it names (info level):
+/// "UID: 501, EUID: 501, GID: 20, EGID: 20, PID: 7, PROC: dscl ODRecordVerifyPassword request, NodeID: …".
+let directoryRequestPrefix = "UID: "
+let directoryRequestInfix = " request, NodeID: "
+/// The requests to opendirectoryd that check a password: the process that sends one read the
+/// password itself, in a terminal or a window of its own, or kept it from before.
+let passwordCheckRequests = [
+    "ODRecordVerifyPassword", "ODRecordVerifyPasswordWithOptions", "ODRecordVerifyPasswordExtended",
+    "ODNodeVerifyCredentialsExtended", "ODNodeSetCredentials", "ODNodeSetCredentialsExtended", "ODRecordChangePassword",
+]
+/// sudo is about to ask for a password in the terminal: the first module of its PAM stack,
+/// pam_smartcard, found no smart card paired with the user. The log entry's pid is sudo's.
+let sudoPromptPrefix = "in pam_sm_authenticate(): SmartCard - User "
+let sudoPromptSuffix = " is not paired with any smartcard."
 
 /// The format strings of the messages the watcher understands, as macOS 26 logs them.
 /// Each log entry carries its format string, so a new one means macOS changed.
@@ -84,6 +113,17 @@ let knownFormats: Set<String> = [
     "Failed to authorize right '%{public}s' by client '%{public}s' [%d] for authorization created by '%{public}s' [%d] (%X,%d) (%i) (engine %llu)",
     "Failed to authorize right '%{public}s' by client '%{public}s' [%d] for authorization created by '%{public}s' [%d] (%X,%d) (%d) (engine %llu)",
     "Evaluate cancelled or failed %d (engine %llu)",
+    "engine %llu: checkpw() returned %d; failed to authenticate user %{public}s (uid %u).",
+    "checkpw() succeeded, creating credential for user %{public}s (engine %llu)",
+    "%{public}s ODRecordVerifyPassword request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, Record: %@",
+    "%{public}s ODRecordVerifyPasswordWithOptions request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, Record: %@, Options: %@",
+    "%{public}s ODRecordVerifyPasswordExtended request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, Record: %@, MetaRecordName: %@, AuthType: %{public}@, Context: %{public,uuid_t}.16P",
+    "%{public}s ODNodeVerifyCredentialsExtended request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, AuthType: %{public}@, Context: %{public,uuid_t}.16P",
+    "%{public}s ODNodeSetCredentials request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, RecordName: %@",
+    "%{public}s ODNodeSetCredentialsExtended request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, AuthType: %{public}@, Context: %{public,uuid_t}.16P",
+    "%{public}s ODRecordChangePassword request, NodeID: %{public,uuid_t}.16P, RecordType: %{public}@, Record: %@, MetaRecordName: %@",
+    // libpam logs pam_smartcard's message, sudo's line, as one string.
+    "%s",
 ]
 
 /// LocalAuthentication's option keys, as they appear in a request's options.
@@ -101,6 +141,8 @@ struct LogEvent: Equatable {
     var message: String
     /// The thread that logged it. securityd handles each request on one thread, start to end.
     var thread: UInt64? = nil
+    /// The process that logged it, as the kernel identified it to the log.
+    var pid: Int32? = nil
 }
 
 enum LogLine: Equatable {
@@ -126,7 +168,8 @@ func parseLogLine(_ line: String) -> LogLine {
         timestamp: object["timestamp"] as? String ?? "",
         format: object["formatString"] as? String,
         message: message,
-        thread: (object["threadID"] as? NSNumber)?.uint64Value))
+        thread: (object["threadID"] as? NSNumber)?.uint64Value,
+        pid: (object["processID"] as? NSNumber)?.int32Value))
 }
 
 private let logDateFormatter: DateFormatter = {
@@ -138,6 +181,9 @@ private let logDateFormatter: DateFormatter = {
 
 /// The date of a log timestamp such as `2026-12-03 11:21:09.982431+0100`.
 func logDate(_ timestamp: String) -> Date? { logDateFormatter.date(from: timestamp) }
+
+/// A date as the log writes its timestamps.
+func logTimestamp(_ date: Date) -> String { logDateFormatter.string(from: date) }
 
 // MARK: - Reading the messages
 
@@ -180,6 +226,14 @@ enum Message: Equatable {
     case mechanism(engine: UInt64, name: String)
     /// authd is done with a right of this evaluation: its dialog, if any, has closed.
     case authorizationEnded(engine: UInt64)
+    /// authd checked a password that the program of this evaluation put in its request.
+    /// `user` is the account it named; authd found it, or it would have logged nothing.
+    case passwordHandedOver(engine: UInt64, user: String, accepted: Bool)
+    /// opendirectoryd is checking a password for this process. `process` is the name
+    /// opendirectoryd logs for it, and `request` its name for the request.
+    case passwordCheck(pid: Int32, process: String, request: String)
+    /// sudo is about to ask for the password of `user` in the terminal. The log entry's pid is sudo's.
+    case passwordPrompt(user: String)
 }
 
 /// A request for rights that authd received (AuthorizationCopyRights).
@@ -226,6 +280,40 @@ private let mechanismPattern = regex(#"^engine (\d+): running mechanism (.+) \(\
 // The right's name and the paths come first and can hold any text; the engine ends the line.
 private let authorizationEndPattern = regex(#"\(engine (\d+)\)$"#)
 private let evaluationFailedPattern = regex(#"^Evaluate cancelled or failed -?\d+ \(engine (\d+)\)$"#)
+// The user name comes from the program, so the engine is read where the program can't write:
+// at the start of a failure, at the end of a success.
+private let checkpwFailedPattern = regex(
+    #"^engine (\d+): checkpw\(\) returned -?\d+; failed to authenticate user (.*) \(uid \d+\)\.$"#, .dotMatchesLineSeparators)
+private let checkpwSucceededPattern = regex(
+    #"^checkpw\(\) succeeded, creating credential for user (.*) \(engine (\d+)\)$"#, .dotMatchesLineSeparators)
+// opendirectoryd writes the numbers before the process's name, which the process chose.
+private let directoryRequestPattern = regex(#"^UID: \d+, EUID: \d+, GID: \d+, EGID: \d+, PID: (\d+), PROC: "#)
+private let passwordCheckPattern = regex(" (" + passwordCheckRequests.joined(separator: "|") + ")" + NSRegularExpression.escapedPattern(for: directoryRequestInfix))
+
+/// "UID: …, PID: %d, PROC: %s ODRecordVerifyPassword request, NodeID: …". The pid comes
+/// before the process's name, so the name can't change it. A name that imitates a request can
+/// only change the name and request the window shows, and only for its own process.
+private func parsePasswordCheck(_ text: String) -> Message? {
+    let string = text as NSString
+    guard let head = directoryRequestPattern.firstMatch(in: text, range: NSRange(location: 0, length: string.length)),
+          let pid = Int32(string.substring(with: head.range(at: 1)))
+    else { return nil }
+    let start = head.range.location + head.range.length
+    guard let request = passwordCheckPattern.firstMatch(in: text, range: NSRange(location: start, length: string.length - start))
+    else { return nil }
+    return .passwordCheck(pid: pid, process: string.substring(with: NSRange(location: start, length: request.range.location - start)),
+                          request: string.substring(with: request.range(at: 1)))
+}
+
+/// authd's "checkpw()" lines, read or not.
+func isCheckpw(_ text: String) -> Bool {
+    (text.hasPrefix(checkpwFailedPrefix) && text.contains(checkpwFailedInfix)) || text.hasPrefix(checkpwSucceededPrefix)
+}
+
+/// sudo's line before it asks for a password, read or not. Compares code units, like the log.
+func isPasswordPrompt(_ text: String) -> Bool {
+    text.utf16.starts(with: sudoPromptPrefix.utf16) && text.utf16.reversed().starts(with: sudoPromptSuffix.utf16.reversed())
+}
 
 /// "Process %s (PID %d) evaluates %ld rights with flags %08x (engine %llu, token %llu): %@".
 /// The path before and the rights after can hold any text the program chose, so the message
@@ -274,6 +362,19 @@ func isMechanism(_ text: String) -> Bool { text.hasPrefix(mechanismPrefix) && te
 func parseMessage(_ text: String) -> Message? {
     if isKeychainPrompt(text) { return parseKeychainPrompt(text) }
     if text.hasPrefix(authorizationRequestPrefix) { return parseAuthorizationRequest(text) }
+    if text.hasPrefix(directoryRequestPrefix) { return parsePasswordCheck(text) }
+    if isPasswordPrompt(text) {
+        let user = text.utf16.dropFirst(sudoPromptPrefix.utf16.count).dropLast(sudoPromptSuffix.utf16.count)
+        return String(user).map { .passwordPrompt(user: $0) }
+    }
+    // Before the mechanisms: the user name in a checkpw line is the program's text.
+    if let groups = firstMatch(checkpwFailedPattern, in: text), let engine = UInt64(groups[0]) {
+        return .passwordHandedOver(engine: engine, user: groups[1], accepted: false)
+    }
+    if let groups = firstMatch(checkpwSucceededPattern, in: text), let engine = UInt64(groups[1]) {
+        return .passwordHandedOver(engine: engine, user: groups[0], accepted: true)
+    }
+    if isCheckpw(text) { return nil }
     if isMechanism(text) {
         return firstMatch(mechanismPattern, in: text).flatMap { groups in
             UInt64(groups[0]).map { .mechanism(engine: $0, name: groups[1]) }
@@ -480,12 +581,22 @@ enum DialogKind: Equatable {
     /// SecurityAgent, for authd: an administrator's password or Touch ID, to grant a program
     /// rights such as running a command as root ("… wants to make changes").
     case authorization
+    /// No dialog: sudo asks for your password in the terminal.
+    case terminalPassword
+    /// No dialog: opendirectoryd checks a password for a process that read it itself, in a
+    /// terminal or a window of its own, or kept it from before.
+    case passwordCheck
+    /// No dialog: authd checks a user name and password that the program put in its request.
+    case passwordHandover
 
     var name: String {
         switch self {
         case .touchID: "Touch ID / password dialog"
         case .keychain: "Keychain access dialog"
         case .authorization: "Authorization dialog"
+        case .terminalPassword: "Terminal password prompt"
+        case .passwordCheck: "Password check by opendirectoryd"
+        case .passwordHandover: "Password check by authd"
         }
     }
 
@@ -495,6 +606,9 @@ enum DialogKind: Equatable {
         case .touchID: "Touch ID dialog"
         case .keychain: "Keychain dialog"
         case .authorization: "Authorization dialog"
+        case .terminalPassword: "Password prompt"
+        case .passwordCheck: "Password check"
+        case .passwordHandover: "Password given to authd"
         }
     }
 }
@@ -508,13 +622,16 @@ enum DialogKey: Hashable {
     case securitydThread(UInt64)
     /// authd's number for the evaluation of a request, which all its messages carry.
     case authorizationEngine(UInt64)
+    /// sudo's pid: its prompt ends when opendirectoryd checks the password typed, or when sudo exits.
+    case passwordPrompt(Int32)
 }
 
 struct Dialog: Equatable {
     var timestamp: String
     var pid: Int32
     /// The name the dialog shows. For a keychain or authorization dialog, securityd's or
-    /// authd's path for the program, which the dialog names it after.
+    /// authd's path for the program, which the dialog names it after; for a password given to
+    /// authd, authd's path for it. For a password check, the name opendirectoryd logs for the process.
     var name: String?
     var reason: String?
     var matchedBy: ReasonMatch
@@ -530,6 +647,13 @@ struct Dialog: Equatable {
     /// For a Touch ID dialog, the authorization dialogs on screen when it came, or closed in
     /// the seconds before. SecurityAgent asks for Touch ID for those on its own behalf.
     var authorizationsOnScreen: [Dialog] = []
+    /// For a terminal password prompt or a password given to authd, the account whose
+    /// password it is, as sudo or the program named it.
+    var account: String? = nil
+    /// For a password check, opendirectoryd's name for the request, such as ODRecordVerifyPassword.
+    var check: String? = nil
+    /// For a password given to authd, whether authd accepted it.
+    var accepted: Bool? = nil
 }
 
 /// How the dialog was tied to the request that carries its reason text.
@@ -547,11 +671,14 @@ enum Finding: Equatable {
     case problem(key: String?, text: String)
 }
 
-/// Follows coreauthd's and securityd's messages and reports each dialog, with its reason
-/// text and name when coreauthd logs them.
+/// Follows coreauthd's, securityd's, authd's, opendirectoryd's and sudo's messages and reports
+/// each dialog, prompt and password check, with its reason text and name when coreauthd logs them.
 final class Correlator {
     /// How long a request with a text may wait for its "showing UI" line.
     static let dialogDeadline: TimeInterval = 3
+    /// A process's password checks this close together count as one: sudo sends two requests
+    /// for one password.
+    static let checkInterval: TimeInterval = 10
 
     private struct Pending {
         var request: Request
@@ -577,6 +704,16 @@ final class Correlator {
     private var unexplainedEngines: [UInt64: Date] = [:]
     /// Authorization dialogs that closed in the last seconds, with when.
     private var closedAuthorizations: [(dialog: Dialog, closed: Date)] = []
+    /// When opendirectoryd last checked a password for each pid.
+    private var checkedPids: [Int32: Date] = [:]
+
+    /// The pids of the sudo prompts reported and not yet ended.
+    var promptPids: [Int32] {
+        openDialogs.keys.compactMap { if case .passwordPrompt(let pid) = $0 { pid } else { nil } }.sorted()
+    }
+
+    /// sudo exited without a password checked: its prompt has ended.
+    func promptEnded(pid: Int32, at timestamp: String) -> [Finding] { close(.passwordPrompt(pid), at: timestamp) }
 
     func handle(_ event: LogEvent, at now: Date) -> [Finding] {
         var findings = expire(at: now)
@@ -600,9 +737,19 @@ final class Correlator {
                     macOS is showing a keychain access dialog, but the watcher couldn't read which process asked for it. Deny it.
                     \(event.message)
                     """))
+            } else if isCheckpw(event.message) {
+                findings.append(.problem(key: nil, text: """
+                    A program gave authd a password itself, without a dialog, but the watcher couldn't read which program or whose password.
+                    \(event.message)
+                    """))
             } else if isMechanism(event.message) {
                 findings.append(.problem(key: nil, text: """
                     macOS may be showing an authorization dialog (an administrator's password or Touch ID), but the watcher couldn't read which process asked for it. Deny or cancel it.
+                    \(event.message)
+                    """))
+            } else if event.message.hasPrefix(directoryRequestPrefix) {
+                findings.append(.problem(key: nil, text: """
+                    A process had opendirectoryd check a password it read itself, but the watcher couldn't read which process.
                     \(event.message)
                     """))
             } else {
@@ -680,6 +827,41 @@ final class Correlator {
             let closing = close(.authorizationEngine(engine), at: event.timestamp)
             for case .closed(let dialog, _) in closing { closedAuthorizations.append((dialog, now)) }
             findings += closing
+        case .passwordHandedOver(let engine, let user, let accepted):
+            if let request = authorizationRequests[engine]?.request {
+                findings.append(.dialog(Dialog(
+                    timestamp: event.timestamp, pid: request.pid, name: request.path, reason: nil, matchedBy: .nothing,
+                    kind: .passwordHandover, rights: request.rights, account: user, accepted: accepted)))
+            } else {
+                findings.append(.problem(key: nil, text: """
+                    A program gave authd the password of \(quoted(user)) itself, without a dialog, and authd \(accepted ? "accepted" : "rejected") it, but the watcher couldn't tell which program.
+                    \(event.message)
+                    """))
+            }
+        case .passwordPrompt(let user):
+            guard let pid = event.pid else {
+                findings.append(.problem(key: nil, text: """
+                    sudo is asking for a password in a terminal, but the log didn't say which process it is.
+                    \(event.message)
+                    """))
+                break
+            }
+            // Asking again before any check, after an empty answer, is the same prompt.
+            guard openDialogs[.passwordPrompt(pid)] == nil else { break }
+            findings.append(open(Dialog(
+                timestamp: event.timestamp, pid: pid, name: nil, reason: nil, matchedBy: .nothing,
+                kind: .terminalPassword, key: .passwordPrompt(pid), account: user)))
+        case .passwordCheck(let pid, let process, let request):
+            let recent = checkedPids[pid].map { now.timeIntervalSince($0) < Self.checkInterval } ?? false
+            checkedPids[pid] = now
+            if openDialogs[.passwordPrompt(pid)] != nil {
+                // The password typed at sudo's prompt: the prompt has ended.
+                findings += close(.passwordPrompt(pid), at: event.timestamp)
+            } else if !recent {
+                findings.append(.dialog(Dialog(
+                    timestamp: event.timestamp, pid: pid, name: process, reason: nil, matchedBy: .nothing,
+                    kind: .passwordCheck, check: request)))
+            }
         }
         return findings
     }
@@ -720,6 +902,7 @@ final class Correlator {
         authorizationRequests = authorizationRequests.filter { now.timeIntervalSince($0.value.seen) < 3600 }
         unexplainedEngines = unexplainedEngines.filter { now.timeIntervalSince($0.value) < 3600 }
         closedAuthorizations.removeAll { now.timeIntervalSince($0.closed) >= Self.dialogDeadline }
+        checkedPids = checkedPids.filter { now.timeIntervalSince($0.value) < Self.checkInterval }
         return findings
     }
 
@@ -729,7 +912,7 @@ final class Correlator {
         guard let format else {
             return .problem(key: "format missing", text: "Log entries no longer say which message format they use, so the watcher can't tell when macOS changes its messages.")
         }
-        return .problem(key: "format " + format, text: "coreauthd, securityd or authd logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
+        return .problem(key: "format " + format, text: "coreauthd, securityd, authd, opendirectoryd or sudo logged a message in a format the watcher doesn't know, so macOS may have changed its log:\n\(format)")
     }
 }
 
@@ -850,6 +1033,10 @@ struct RecordedProcess: Equatable {
     /// The program it ran last, and its command line then.
     var executable: String?
     var command: String?
+    /// The code of that program, as the kernel checked it while it ran.
+    var code: CodeIdentity? = nil
+    /// When it exited, in seconds since 1970; nil while it runs.
+    var exited: Double? = nil
 }
 
 /// The code a process runs, as the kernel checks it.
@@ -899,6 +1086,8 @@ protocol ProcessSource {
     func signature(_ executable: String) -> Result<FileSignature, Error>
     /// The process that had this version, as the history recorded it, even if it has exited.
     func recorded(version: Int32) -> RecordedProcess?
+    /// The last process the history recorded with this pid, even if it has exited.
+    func recorded(pid: Int32) -> RecordedProcess?
 }
 
 func hex(_ bytes: some Sequence<UInt8>) -> String {
@@ -914,6 +1103,17 @@ private let csOpsCDHash: UInt32 = 5
 private let csValid: UInt32 = 0x1
 private let csPlatformBinary: UInt32 = 0x0400_0000
 
+/// The code the process runs, as the kernel checks it.
+func codeIdentity(_ pid: Int32) -> CodeIdentity? {
+    guard let csops else { return nil }
+    var hash = [UInt8](repeating: 0, count: 20)
+    var status: UInt32 = 0
+    guard csops(pid, csOpsCDHash, &hash, hash.count) == 0,
+          csops(pid, csOpsStatus, &status, MemoryLayout<UInt32>.size) == 0
+    else { return nil }
+    return CodeIdentity(cdhash: hex(hash), valid: status & csValid != 0, platform: status & csPlatformBinary != 0)
+}
+
 struct LiveProcesses: ProcessSource {
     /// Nil where nothing records processes, as in --demo: a chain then stops where a
     /// parent has exited.
@@ -921,15 +1121,9 @@ struct LiveProcesses: ProcessSource {
 
     func recorded(version: Int32) -> RecordedProcess? { history?.process(version: version) }
 
-    func code(_ pid: Int32) -> CodeIdentity? {
-        guard let csops else { return nil }
-        var hash = [UInt8](repeating: 0, count: 20)
-        var status: UInt32 = 0
-        guard csops(pid, csOpsCDHash, &hash, hash.count) == 0,
-              csops(pid, csOpsStatus, &status, MemoryLayout<UInt32>.size) == 0
-        else { return nil }
-        return CodeIdentity(cdhash: hex(hash), valid: status & csValid != 0, platform: status & csPlatformBinary != 0)
-    }
+    func recorded(pid: Int32) -> RecordedProcess? { history?.process(pid: pid) }
+
+    func code(_ pid: Int32) -> CodeIdentity? { codeIdentity(pid) }
 
     func facts(_ pid: Int32) -> ProcessFacts? { kernelFacts(pid) }
 
@@ -1064,20 +1258,34 @@ struct Chain: Equatable {
     }
 }
 
-/// The process, its parent, and so on up to launchd (PID 1). Where a parent has exited, the
+/// The process, its parent, and so on up to launchd (PID 1). Where a process has exited, the
 /// chain goes on with the processes the history recorded while they ran.
 func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> Chain {
     enum Step {
         case live(Int32)
-        /// The parent of `child` exited: look it up in the history by its version.
-        case recorded(version: Int32, child: Int32)
+        /// The process with this version exited: look it up in the history. `child` is the
+        /// process it started; nil for the one that asked, gone before the chain was read.
+        case recorded(version: Int32, child: Int32?)
     }
     var chain = Chain()
+    let now = Date().timeIntervalSince1970
     var step = Step.live(start)
+    // A process that exited longer ago is an older one that had the same pid: the history
+    // keeps the parents of running processes for as long as those run.
+    if let record = source.recorded(pid: start), now - (record.exited ?? now) < 60 {
+        // A zombie, exited but not yet reaped by its parent: the kernel still gives its start
+        // time, but not its program or its code.
+        let zombie = source.facts(start).map {
+            $0.started == record.started && source.executable(start) == nil && source.code(start) == nil
+        }
+        if zombie ?? true { step = .recorded(version: record.identity.version, child: nil) }
+    }
     var seenPids: Set<Int32> = []
     var seenVersions: Set<Int32> = []
     // launchd never runs another program, so its version stays the same.
     let launchd = source.facts(1)?.identity?.version
+    /// When the process of the last entry exited; infinity while it runs.
+    var lastExit = Double.infinity
     walk: while true {
         guard chain.entries.count < limit else {
             chain.notes.append("The chain is too long, so it stops after \(limit) processes.")
@@ -1108,6 +1316,7 @@ func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> 
                 }
             }
             chain.entries.append(entry)
+            lastExit = .infinity
             guard let facts else {
                 if let child = chain.entries.dropLast().last {
                     chain.gap = chain.gap ?? .parentExited(child.pid)
@@ -1133,21 +1342,34 @@ func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> 
             }
         case .recorded(let version, let child):
             guard seenVersions.insert(version).inserted, let record = source.recorded(version: version) else {
-                chain.gap = chain.gap ?? .parentExited(child)
+                chain.gap = chain.gap ?? .parentExited(child ?? start)
                 step = .live(1)
                 continue
             }
-            if source.facts(record.pid)?.identity?.uniqueID == record.identity.uniqueID {
+            if child != nil, source.facts(record.pid)?.identity?.uniqueID == record.identity.uniqueID {
                 step = .live(record.pid)
                 continue
             }
-            chain.rebuilt = chain.rebuilt ?? child
-            chain.entries.append(ChainEntry(
+            // A parent that exited before its child: the child went on alone, as after nohup.
+            // One that exited after it only outlived it.
+            let exited = record.exited ?? now
+            if let child, exited < lastExit { chain.rebuilt = chain.rebuilt ?? child }
+            var entry = ChainEntry(
                 pid: record.pid,
                 facts: ProcessFacts(ppid: record.ppid, uid: record.uid, started: record.started, identity: record.identity),
-                executable: record.executable, command: record.command, exited: true))
+                executable: record.executable, command: record.command, exited: true)
+            if child == nil {
+                entry.code = record.code
+                if entry.code?.platform != true {
+                    entry.signature = runningSignature(code: entry.code, file: entry.executable.map(source.signature))
+                }
+                chain.notes.append("pid \(record.pid) had exited when the watcher looked: its line shows what the watcher saw while it ran.")
+            }
+            chain.entries.append(entry)
+            lastExit = exited
             let parent = record.identity.parentVersion
             if parent == launchd {
+                if child == nil { chain.gap = chain.gap ?? .startedByLaunchd(record.pid) }
                 step = .live(1)
             } else if record.ppid != 1, source.facts(record.ppid)?.identity?.uniqueID == record.identity.parentUniqueID {
                 // Its parent still runs: the history recorded it while that parent was its parent.
@@ -1159,9 +1381,24 @@ func walkChain(from start: Int32, in source: ProcessSource, limit: Int = 64) -> 
     }
     let commands = source.commandLines(chain.entries.filter { !$0.exited }.map(\.pid))
     for index in chain.entries.indices where !chain.entries[index].exited {
-        chain.entries[index].command = commands[chain.entries[index].pid]
+        let entry = chain.entries[index]
+        var command = commands[entry.pid]
+        // ps shows "(name)" for a process that is exiting, its arguments gone: the history
+        // read them while it ran, if it saw the program that runs now.
+        if command.map(isPlaceholderCommand) ?? true, let record = source.recorded(pid: entry.pid),
+           let unique = entry.facts?.identity?.uniqueID, record.identity.uniqueID == unique,
+           let executable = entry.executable, record.executable == executable, let recorded = record.command {
+            command = recorded
+        }
+        chain.entries[index].command = command
     }
     return chain
+}
+
+/// What ps shows for a process whose arguments it can't read: "(name)" while it exits,
+/// "<defunct>" once it has.
+func isPlaceholderCommand(_ command: String) -> Bool {
+    (command.hasPrefix("(") && command.hasSuffix(")")) || command == "<defunct>"
 }
 
 // MARK: - Process history
@@ -1175,8 +1412,6 @@ final class ProcessHistory {
         var process: RecordedProcess
         /// Each program the process ran has its own version.
         var versions: [Int32] = []
-        /// When it exited, in seconds since 1970.
-        var exited: Double?
     }
 
     private let queue = DispatchQueue(label: "touchid-watcher.history", qos: .userInteractive)
@@ -1221,6 +1456,14 @@ final class ProcessHistory {
         }
     }
 
+    /// The last process recorded with this pid, running or exited.
+    func process(pid: Int32) -> RecordedProcess? {
+        queue.sync {
+            drain()
+            return records.values.map(\.process).filter { $0.pid == pid }.max { $0.started < $1.started }
+        }
+    }
+
     /// Watches the process, and records it if it is new. Returns its unique id.
     @discardableResult
     private func watch(_ pid: Int32) -> UInt64? {
@@ -1231,7 +1474,7 @@ final class ProcessHistory {
         if records[identity.uniqueID] == nil {
             records[identity.uniqueID] = Record(process: RecordedProcess(
                 pid: pid, ppid: facts.ppid, uid: facts.uid, started: facts.started, identity: identity,
-                executable: executablePath(pid), command: arguments(pid)))
+                executable: executablePath(pid), command: arguments(pid), code: codeIdentity(pid)))
         }
         remember(identity.version, of: identity.uniqueID)
         byPid[pid] = identity.uniqueID
@@ -1270,6 +1513,7 @@ final class ProcessHistory {
             remember(identity.version, of: id)
             records[id]?.process.executable = executablePath(pid)
             records[id]?.process.command = arguments(pid)
+            records[id]?.process.code = codeIdentity(pid)
         }
         if event.fflags & UInt32(NOTE_FORK) != 0 {
             for child in childPids(pid) {
@@ -1283,8 +1527,8 @@ final class ProcessHistory {
     }
 
     private func exited(_ id: UInt64) {
-        guard let record = records[id], record.exited == nil else { return }
-        records[id]?.exited = Date().timeIntervalSince1970
+        guard let record = records[id], record.process.exited == nil else { return }
+        records[id]?.process.exited = Date().timeIntervalSince1970
         if byPid[record.process.pid] == id { byPid[record.process.pid] = nil }
     }
 
@@ -1294,7 +1538,7 @@ final class ProcessHistory {
         for pid in allPids() where pid > 0 {
             if let id = watch(pid) { running.insert(id) }
         }
-        for (id, record) in records where record.exited == nil && !running.contains(id) { exited(id) }
+        for (id, record) in records where record.process.exited == nil && !running.contains(id) { exited(id) }
         sweeps += 1
         if sweeps % 15 == 0 { prune() }
     }
@@ -1302,14 +1546,14 @@ final class ProcessHistory {
     /// Forgets the processes that exited over 30 s ago and that no running process descends from.
     private func prune() {
         var keep: Set<UInt64> = []
-        for (id, record) in records where record.exited == nil {
+        for (id, record) in records where record.process.exited == nil {
             var next: UInt64? = id
             while let current = next, keep.insert(current).inserted {
                 next = records[current].flatMap { byVersion[$0.process.identity.parentVersion] }
             }
         }
         let before = Date().timeIntervalSince1970 - 30
-        for (id, record) in records where !keep.contains(id) && (record.exited ?? .infinity) < before {
+        for (id, record) in records where !keep.contains(id) && (record.process.exited ?? .infinity) < before {
             for version in record.versions where byVersion[version] == id { byVersion[version] = nil }
             records[id] = nil
         }
@@ -1602,12 +1846,24 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     let assessment = assess(code: caller?.code, signature: caller?.signature, chain: chain,
                             approvals: approved.approvals, agents: agents)
     var lines = [Line("\(clockTime(fromLog: dialog.timestamp))  \(dialog.kind.name) for pid \(dialog.pid)", .title)]
+    let rights = dialog.rights.map { $0.isEmpty ? "none" : $0.map(quoted).joined(separator: ", ") } ?? "unreadable"
     if dialog.kind == .keychain {
         lines.append(Line("Program path:    \(quoted(dialog.name))  (from securityd; the dialog names the program after it)", .field))
     } else if dialog.kind == .authorization {
         lines.append(Line("Program path:    \(quoted(dialog.name))  (from authd; the dialog names the program after it)", .field))
-        let rights = dialog.rights.map { $0.isEmpty ? "none" : $0.map(quoted).joined(separator: ", ") } ?? "unreadable"
         lines.append(Line("Rights asked:    \(rights)  (named by the program that asked)", .field))
+    } else if dialog.kind == .terminalPassword {
+        lines.append(Line("Asks for:        the password of \(quoted(dialog.account)), in the terminal: no dialog shows it  (from sudo's log)", .field))
+    } else if dialog.kind == .passwordCheck {
+        lines.append(Line("Checked by:      opendirectoryd (\(visible(dialog.check ?? "?"))), for this process  (from opendirectoryd)", .field))
+        lines.append(Line("Process name:    \(quoted(dialog.name))  (from opendirectoryd)", .field))
+        lines.append(Line("No dialog:       the process read the password itself, in a terminal or a window of its own, or kept it from before", .field))
+    } else if dialog.kind == .passwordHandover {
+        lines.append(Line("Program path:    \(quoted(dialog.name))  (from authd)", .field))
+        lines.append(Line("Rights asked:    \(rights)  (named by the program that asked)", .field))
+        lines.append(Line("Password of:     \(quoted(dialog.account))  (named by the program)", .field))
+        let result = dialog.accepted.map { $0 ? "authd accepted it: the program knows this password" : "authd rejected it" } ?? "unknown"
+        lines.append(Line("Result:          \(result)", .field))
     } else if dialog.ownDialog {
         lines.append(Line("Drawn by:        the program itself, so what the dialog says is up to it", .field))
         lines += textLines(dialog.texts)
@@ -1618,8 +1874,9 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
             lines.append(Line("                 (tied to this dialog by pid, not by request id)", .quiet))
         }
     }
-    lines.append(Line("Code hash:       \(describe(caller?.code))  (from the kernel: the code that runs)", .field))
-    lines.append(Line("Part of macOS:   \(caller?.code.map { $0.platform ? "yes" : "no" } ?? "unknown")  (from the kernel)", .field))
+    let kernel = caller?.exited == true ? "from the kernel, while it ran" : "from the kernel"
+    lines.append(Line("Code hash:       \(describe(caller?.code))  (\(kernel): the code that runs)", .field))
+    lines.append(Line("Part of macOS:   \(caller?.code.map { $0.platform ? "yes" : "no" } ?? "unknown")  (\(kernel))", .field))
     if caller?.code?.platform != true {
         lines.append(Line("Signed by:       \(describe(caller?.signature))", .field))
     }
@@ -1628,6 +1885,11 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     let forAnother = isSecurityAgent(dialog, chain: chain)
     if forAnother {
         lines.append(Line("⚠ TOUCH ID FOR ANOTHER PROGRAM: SecurityAgent draws the dialogs of authd and securityd, and asks for Touch ID on their behalf. No authorization dialog the watcher saw is on screen, so it can't tell which program this is for. Deny or cancel it, unless another window names who asked.", .warning))
+        verdict = true
+    }
+    let handedOver = dialog.kind == .passwordHandover
+    if handedOver {
+        lines.append(Line("⚠ PASSWORD WITHOUT A DIALOG: the program gave authd this password itself, so macOS showed no dialog for it. It read the password some other way: typed into a window of its own or a terminal, or kept from before.", .warning))
         verdict = true
     }
     if dialog.ownDialog, assessment.unapproved {
@@ -1668,20 +1930,58 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
     if verdict || !assessment.agents.isEmpty { lines.append(Line("", .plain)) }
     lines.append(Line("Process chain (the program that asked first, then who started it):", .field))
     lines += chainLines(chain, flagged: assessment.unapproved ? dialog.pid : nil, agents: assessment.agents, gapShown: unclear, rebuiltShown: true)
-    let alarm = forAnother || assessment.unapproved || unclear || chain.rebuilt != nil || approved.problem != nil
+    let alarm = forAnother || handedOver || assessment.unapproved || unclear || chain.rebuilt != nil || approved.problem != nil
         || !assessment.agents.isEmpty ? "⚠ " : ""
     let fileName = { (path: String) in (path as NSString).lastPathComponent }
-    let name = (dialog.kind == .touchID ? dialog.name : dialog.name.map(fileName)) ?? caller?.executable.map(fileName) ?? "?"
-    return Report(title: "\(alarm)\(dialog.kind.shortName): \(visible(name)) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
+    let executable = caller?.executable.map(fileName)
+    let name: String? = switch dialog.kind {
+    case .touchID: dialog.name ?? executable
+    // The kernel's name first: opendirectoryd's comes from the process.
+    case .terminalPassword, .passwordCheck: executable ?? dialog.name
+    case .keychain, .authorization, .passwordHandover: dialog.name.map(fileName) ?? executable
+    }
+    return Report(title: "\(alarm)\(dialog.kind.shortName): \(visible(name ?? "?")) (pid \(dialog.pid))", lines: lines, dialog: dialog.key)
 }
 
 /// A dialog's report, and whether it gets a window. The lock screen gets none, and neither
-/// does SecurityAgent's Touch ID for an authorization dialog: that dialog has its own.
+/// does SecurityAgent's Touch ID for an authorization dialog: that dialog has its own. Nor
+/// do the password checks of macOS's own programs in `macOSPasswordCheckers`.
 func delivery(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents: [KnownAgent]) -> (report: Report, window: Bool) {
     if isSecurityAgent(dialog, chain: chain), !dialog.authorizationsOnScreen.isEmpty {
         return (securityAgentReport(dialog), false)
     }
+    if dialog.kind == .passwordCheck, let checker = macOSPasswordChecker(dialog, chain: chain) {
+        return (checkerReport(dialog, checker: checker), false)
+    }
     return (dialogReport(dialog, chain: chain, approved: approved, agents: agents), !isLockScreen(dialog, chain: chain))
+}
+
+/// macOS's own programs that have opendirectoryd check passwords, by name and path. authd,
+/// authorizationhost, SecurityAgent and coreauthd check the ones typed into the dialogs that
+/// get windows, and a password a program hands authd gets one too; loginwindow checks the
+/// lock screen's. appleaccountd and cdpd check the password they keep for your Apple Account
+/// and iCloud Keychain, unasked, several times a day. Their checks get a line in the log.
+let macOSPasswordCheckers = [
+    (name: "authd", path: "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/authd.xpc/Contents/MacOS/authd"),
+    (name: "authorizationhost", path: "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/authorizationhost.bundle/Contents/MacOS/authorizationhost"),
+    (name: "SecurityAgent", path: securityAgentPath),
+    (name: "coreauthd", path: "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd"),
+    (name: "loginwindow", path: loginwindowPath),
+    (name: "appleaccountd", path: "/usr/libexec/appleaccountd"),
+    (name: "cdpd", path: "/System/Library/PrivateFrameworks/CoreCDP.framework/Versions/A/Resources/cdpd"),
+]
+
+/// The name of the program in `macOSPasswordCheckers` that the process checking the password
+/// runs, as the kernel's facts show it; nil for any other program.
+func macOSPasswordChecker(_ dialog: Dialog, chain: Chain) -> String? {
+    macOSPasswordCheckers.first { asksAsMacOSProgram($0.path, dialog, chain: chain) }?.name
+}
+
+/// One line for the log file: a program in `macOSPasswordCheckers` had a password checked.
+func checkerReport(_ dialog: Dialog, checker: String) -> Report {
+    Report(title: "", lines: [Line(
+        "\(clockTime(fromLog: dialog.timestamp))  \(checker), pid \(dialog.pid), part of macOS, had opendirectoryd check a password (\(visible(dialog.check ?? "?")))",
+        .title)])
 }
 
 /// One line for the log file: SecurityAgent asked for Touch ID for an authorization dialog
@@ -1762,13 +2062,15 @@ func commandShowsExecutable(_ command: String?, _ executable: String?) -> Bool {
 }
 
 /// The chain, one process per line; `flagged` marks the process that asked in red.
-/// Processes that have exited are red too. `gapShown` and `rebuiltShown` say a warning above
-/// already explains the chain's gap, or the parents that exited.
+/// Parents that have exited are red too when one exited before its child, as after nohup;
+/// the process that asked is not, for having exited. `gapShown` and `rebuiltShown` say a
+/// warning above already explains the chain's gap, or the parents that exited.
 func chainLines(_ chain: Chain, flagged: Int32?, agents: [AgentInChain], gapShown: Bool = false, rebuiltShown: Bool = false) -> [Line] {
     var lines: [Line] = []
-    for entry in chain.entries {
+    for (index, entry) in chain.entries.enumerated() {
         let agent = agents.first { $0.pid == entry.pid }
-        let style: Style = entry.pid == flagged && !entry.exited ? .warning : agent != nil ? .agent : entry.exited ? .warning : .plain
+        let style: Style = index == 0 && entry.pid == flagged ? .warning : agent != nil ? .agent
+            : entry.exited && index > 0 && chain.rebuilt != nil ? .warning : .plain
         let pid = String(entry.pid)
         var text = String(repeating: " ", count: max(0, 7 - pid.count)) + pid + "  "
         text += entry.command.map(visible) ?? "(command line unreadable)"
@@ -1814,6 +2116,8 @@ final class Watcher {
     private var stoppedAt: Date?
     private var shownProblems: Set<String> = []
     private var timer: DispatchSourceTimer?
+    /// The kernel's unique id of each sudo whose prompt has a window, by pid, when the kernel gave it.
+    private var prompts: [Int32: UInt64] = [:]
 
     init(deliver: @escaping Deliver, dismiss: @escaping Dismiss) {
         self.deliver = deliver
@@ -1829,7 +2133,10 @@ final class Watcher {
         queue.async { self.launch() }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [unowned self] in self.correlator.expire(at: Date()).forEach(self.report) }
+        timer.setEventHandler { [unowned self] in
+            self.correlator.expire(at: Date()).forEach(self.report)
+            self.endPrompts()
+        }
         timer.resume()
         self.timer = timer
     }
@@ -1884,7 +2191,7 @@ final class Watcher {
                 let text = "Watching again. Dialogs shown between \(clockTime(stoppedAt)) and \(clockTime(Date())) were not seen."
                 deliver(problemReport(text, title: "touchid-watcher: watching again"), true)
             } else {
-                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID, password, keychain and authorization dialogs, pid \(getpid())", .title)]), false)
+                deliver(Report(title: "", lines: [Line("\(clockTime(Date()))  watching for Touch ID, password, keychain and authorization dialogs, sudo prompts and password checks, pid \(getpid())", .title)]), false)
             }
         case .nothing:
             break
@@ -1899,16 +2206,36 @@ final class Watcher {
         switch finding {
         case .dialog(let dialog):
             // First, while the program that asked still waits for the dialog.
-            let shown = delivery(dialog, chain: walkChain(from: dialog.pid, in: processes), approved: loadApprovals(), agents: agents)
+            let chain = walkChain(from: dialog.pid, in: processes)
+            let shown = delivery(dialog, chain: chain, approved: loadApprovals(), agents: agents)
             deliver(shown.report, shown.window)
+            if case .passwordPrompt(let pid)? = dialog.key, let sudo = chain.entries.first, !sudo.exited {
+                prompts[pid] = sudo.facts?.identity?.uniqueID
+            }
         case .closed(let dialog, let timestamp):
             deliver(closedReport(dialog, timestamp: timestamp), false)
             if let key = dialog.key { dismiss(key) }
+            if case .passwordPrompt(let pid)? = dialog.key { prompts[pid] = nil }
         case .unanswered(let request, let timestamp):
             let chain = walkChain(from: request.pid, in: processes)
             deliver(unansweredReport(request, timestamp: timestamp, chain: chain, agents: agents), true)
         case .problem(let key, let text):
             deliver(problemReport(text), key.map { shownProblems.insert($0).inserted } ?? true)
+        }
+    }
+
+    /// Ends the prompts of the sudo processes that exited without a password checked, as
+    /// when you press Control-C.
+    private func endPrompts() {
+        for pid in correlator.promptPids {
+            let unique = prompts[pid]
+            guard let facts = kernelFacts(pid) else {
+                correlator.promptEnded(pid: pid, at: logTimestamp(Date())).forEach(report)
+                continue
+            }
+            if let unique, let identity = facts.identity, identity.uniqueID != unique {
+                correlator.promptEnded(pid: pid, at: logTimestamp(Date())).forEach(report)
+            }
         }
     }
 
@@ -2097,7 +2424,7 @@ enum Main {
         }
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "Watching for Touch ID, password, keychain and authorization dialogs")
+            reason: "Watching for Touch ID, password, keychain and authorization dialogs, sudo prompts and password checks")
         let signals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)

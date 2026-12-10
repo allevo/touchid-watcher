@@ -31,12 +31,12 @@ let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appen
 
 /// A log entry as coreauthd writes it, with the format string that matches its message.
 func event(_ message: String, at timestamp: String = "2026-12-03 11:21:09.000000+0100", format: String?? = nil,
-           thread: UInt64? = nil) -> LogEvent {
+           thread: UInt64? = nil, pid: Int32? = nil) -> LogEvent {
     let guessed = knownFormats.first { known in
         let head = known.prefix { $0 != "%" && $0 != " " && $0 != ":" }
         return message.hasPrefix(head)
     }
-    return LogEvent(timestamp: timestamp, format: format ?? guessed, message: message, thread: thread)
+    return LogEvent(timestamp: timestamp, format: format ?? guessed, message: message, thread: thread, pid: pid)
 }
 
 /// securityd's line for a keychain "allow access" prompt, with a shortened ACL.
@@ -60,6 +60,24 @@ func authorizationFailed(_ right: String, engine: UInt64) -> String {
 
 func authorized(_ right: String, engine: UInt64) -> String {
     "Succeeded authorizing right '\(right)' by client '/a' [7] for authorization created by '/a' [7] (3,0) (engine \(engine))"
+}
+
+/// opendirectoryd's info line for a request from a process, as macOS 26 logs it.
+func directoryRequest(pid: Int32, process: String, request: String = "ODRecordVerifyPassword",
+                      rest: String = "RecordType: dsRecTypeStandard:Users, Record: <private>") -> String {
+    "UID: 501, EUID: 501, GID: 20, EGID: 20, PID: \(pid), PROC: \(process) \(request) request, NodeID: C72AB0CC-0E02-4651-B943-D7F63696F057, \(rest)"
+}
+
+func checkpwFailed(user: String, engine: UInt64) -> String {
+    "engine \(engine): checkpw() returned -2; failed to authenticate user \(user) (uid 4294967294)."
+}
+
+func checkpwSucceeded(user: String, engine: UInt64) -> String {
+    "checkpw() succeeded, creating credential for user \(user) (engine \(engine))"
+}
+
+func sudoPrompt(user: String = "example-user") -> String {
+    "in pam_sm_authenticate(): SmartCard - User \(user) is not paired with any smartcard."
 }
 
 /// SecurityAgent asking coreauthd for Touch ID for a dialog it draws, as on macOS 26.
@@ -116,6 +134,7 @@ struct FakeProcesses: ProcessSource {
         }
     }
     func recorded(version: Int32) -> RecordedProcess? { history[version] }
+    func recorded(pid: Int32) -> RecordedProcess? { history.values.filter { $0.pid == pid }.max { $0.started < $1.started } }
     func executable(_ pid: Int32) -> String? { table[pid]?.executable }
     func commandLines(_ pids: [Int32]) -> [Int32: String] {
         var result: [Int32: String] = [:]
@@ -188,12 +207,14 @@ enum Tests {
         recordedKeychainPrompts()
         recordedClosedDialogs()
         recordedAuthorizationDialogs()
+        recordedPasswordChecks()
         logLines()
         options()
         messages()
         correlation()
         keychainCorrelation()
         authorizationCorrelation()
+        passwordCorrelation()
         closing()
         chains()
         approvedLists()
@@ -284,7 +305,47 @@ enum Tests {
         }
     }
 
+    static func recordedPasswordChecks() {
+        test("recorded macOS 26 log: dscl, a password given to authd by osascript, and sudo without a terminal") {
+            let text = try String(contentsOf: fixtures.appendingPathComponent("password-checks.ndjson"), encoding: .utf8)
+            let found = findings(inRecording: text)
+            let shown = dialogs(found)
+            checkEqual(found.count, shown.count)
+            checkEqual(shown.map(\.pid), [78195, 770, 78226, 78269, 78331])
+            checkEqual(shown.map(\.kind), [.passwordCheck, .passwordCheck, .passwordHandover, .passwordCheck, .terminalPassword])
+            checkEqual(shown.map(\.name), ["dscl", "authd", "/usr/bin/osascript", "authorizationhost", nil])
+            checkEqual(shown.map(\.check), ["ODRecordVerifyPassword", "ODRecordVerifyPassword", nil, "ODRecordVerifyPassword", nil])
+            checkEqual(shown[2].account, "nobody")
+            checkEqual(shown[2].accepted, false)
+            checkEqual(shown[2].rights, ["system.privilege.admin"])
+            checkEqual(shown[4].account, "example-user")
+            checkEqual(shown.map(\.key), [nil, nil, nil, nil, .passwordPrompt(78331)])
+            checkEqual(shown.first?.timestamp, "2026-12-09 15:30:35.384354+0100")
+        }
+    }
+
     static func logLines() {
+        test("log predicate: opendirectoryd's password checks, authd's checkpw lines and sudo's line before its prompt") {
+            let predicate = NSPredicate(format: logPredicate)
+            func selects(_ process: String, _ subsystem: String, _ category: String, _ message: String) -> Bool {
+                predicate.evaluate(with: ["process": process, "subsystem": subsystem, "category": category, "eventMessage": message])
+            }
+            let od = "com.apple.opendirectoryd"
+            for request in passwordCheckRequests {
+                check(selects("opendirectoryd", od, "session", directoryRequest(pid: 7, process: "dscl", request: request)), request)
+            }
+            check(!selects("opendirectoryd", od, "session", directoryRequest(pid: 7, process: "dscl", request: "ODNodePasswordContentCheck")))
+            check(!selects("opendirectoryd", od, "session", "UID: 501, EUID: 501, GID: 20, EGID: 20, PID: 7, PROC: git RPC: getpwuid, Module: SystemCache"))
+            check(!selects("opendirectoryd", od, "auth", directoryRequest(pid: 7, process: "dscl")))
+            check(!selects("dscl", od, "session", directoryRequest(pid: 7, process: "dscl")))
+            let authd = "com.apple.Authorization"
+            check(selects("authd", authd, "authd", checkpwFailed(user: "nobody", engine: 1)))
+            check(selects("authd", authd, "authd", checkpwSucceeded(user: "nobody", engine: 1)))
+            check(!selects("authd", authd, "authd", "engine 1: user not used password"))
+            check(selects("sudo", "", "", sudoPrompt()))
+            check(!selects("sudo", "", "", "Reading config"))
+            check(!selects("login", "", "", sudoPrompt()))
+        }
         test("log predicate: authd's lines, and coreauthd's requests but not their results") {
             let predicate = NSPredicate(format: logPredicate)
             func selects(_ process: String, _ subsystem: String, _ message: String) -> Bool {
@@ -319,6 +380,9 @@ enum Tests {
             checkEqual(
                 parseLogLine(#"{"timestamp":"t","eventMessage":"m","threadID":82425581}"#),
                 .event(LogEvent(timestamp: "t", format: nil, message: "m", thread: 82425581)))
+            checkEqual(
+                parseLogLine(#"{"timestamp":"t","eventMessage":"m","processID":74306}"#),
+                .event(LogEvent(timestamp: "t", format: nil, message: "m", pid: 74306)))
         }
     }
 
@@ -436,6 +500,45 @@ enum Tests {
             checkEqual(parseMessage(authorizationFailed("system.privilege.admin", engine: 2585244)), .authorizationEnded(engine: 2585244))
             checkEqual(parseMessage(authorized("system.privilege.admin", engine: 9)), .authorizationEnded(engine: 9))
             checkEqual(parseMessage("Failed to authorize right 'x' in a new way"), nil)
+        }
+        test("messages: opendirectoryd's password checks, for each request") {
+            checkEqual(parseMessage(directoryRequest(pid: 78195, process: "dscl")),
+                       .passwordCheck(pid: 78195, process: "dscl", request: "ODRecordVerifyPassword"))
+            for request in passwordCheckRequests {
+                checkEqual(parseMessage(directoryRequest(pid: 7, process: "Example App", request: request, rest: "RecordType: x, AuthType: y")),
+                           .passwordCheck(pid: 7, process: "Example App", request: request))
+            }
+            checkEqual(parseMessage(directoryRequest(pid: 7, process: "x", request: "ODNodePasswordContentCheck")), nil)
+            checkEqual(parseMessage("UID: 501, EUID: 501, PID: 7, PROC: x ODRecordVerifyPassword request, NodeID: 1"), nil)
+        }
+        test("messages: a process's name can't change the pid of its password check") {
+            let forged = "x PID: 1, PROC: y ODNodeSetCredentials request, NodeID: 0,"
+            checkEqual(parseMessage(directoryRequest(pid: 66, process: forged)),
+                       .passwordCheck(pid: 66, process: "x PID: 1, PROC: y", request: "ODNodeSetCredentials"))
+            checkEqual(parseMessage("UID: 501, EUID: 501, GID: 20, EGID: 20, PID: 66, PROC: \(forged) RPC: getpwuid"),
+                       .passwordCheck(pid: 66, process: "x PID: 1, PROC: y", request: "ODNodeSetCredentials"))
+        }
+        test("messages: authd's checkpw lines") {
+            checkEqual(parseMessage(checkpwFailed(user: "nobody", engine: 2589557)),
+                       .passwordHandedOver(engine: 2589557, user: "nobody", accepted: false))
+            checkEqual(parseMessage(checkpwSucceeded(user: "Example User", engine: 9)),
+                       .passwordHandedOver(engine: 9, user: "Example User", accepted: true))
+            checkEqual(parseMessage("engine x: checkpw() returned -2; failed to authenticate user nobody (uid 1)."), nil)
+            checkEqual(parseMessage("checkpw() succeeded, creating credential for user nobody"), nil)
+        }
+        test("messages: a user name in a checkpw line can't change its engine") {
+            checkEqual(parseMessage(checkpwFailed(user: "a (uid 1). engine 5: x", engine: 9)),
+                       .passwordHandedOver(engine: 9, user: "a (uid 1). engine 5: x", accepted: false))
+            checkEqual(parseMessage(checkpwSucceeded(user: "a (engine 5)", engine: 9)),
+                       .passwordHandedOver(engine: 9, user: "a (engine 5)", accepted: true))
+            checkEqual(parseMessage(checkpwFailed(user: "x: running mechanism y (1 of 2)", engine: 9)),
+                       .passwordHandedOver(engine: 9, user: "x: running mechanism y (1 of 2)", accepted: false))
+        }
+        test("messages: sudo's line before its prompt") {
+            checkEqual(parseMessage(sudoPrompt()), .passwordPrompt(user: "example-user"))
+            checkEqual(parseMessage(sudoPrompt(user: "é\u{301} is not paired with any smartcard.")),
+                       .passwordPrompt(user: "é\u{301} is not paired with any smartcard."))
+            check(!isPasswordPrompt("in pam_sm_authenticate(): SmartCard - User x is paired"))
         }
         test("messages: a right's name can't change the engine that ends the line") {
             checkEqual(parseMessage(authorizationFailed("x (engine 1)", engine: 9)), .authorizationEnded(engine: 9))
@@ -666,6 +769,93 @@ enum Tests {
         }
     }
 
+    static func passwordCorrelation() {
+        test("sudo: its prompt opens with its line, and closes when opendirectoryd checks the password typed") {
+            let correlator = Correlator()
+            let shown = dialogs(correlator.handle(event(sudoPrompt(), at: "ts", pid: 74306), at: t0))
+            checkEqual(shown, [Dialog(timestamp: "ts", pid: 74306, name: nil, reason: nil, matchedBy: .nothing,
+                                      kind: .terminalPassword, key: .passwordPrompt(74306), account: "example-user")])
+            checkEqual(correlator.promptPids, [74306])
+            checkEqual(correlator.handle(event(sudoPrompt(), pid: 74306), at: t0 + 1), [])
+            checkEqual(correlator.handle(event(directoryRequest(pid: 74306, process: "sudo"), at: "typed"), at: t0 + 5),
+                       [.closed(shown[0], timestamp: "typed")])
+            checkEqual(correlator.promptPids, [])
+            // sudo's second request for the same password.
+            checkEqual(correlator.handle(event(directoryRequest(pid: 74306, process: "sudo", request: "ODRecordVerifyPasswordExtended")), at: t0 + 5), [])
+            // A wrong password: sudo asks again.
+            let again = dialogs(correlator.handle(event(sudoPrompt(), pid: 74306), at: t0 + 8))
+            checkEqual(again.map(\.key), [.passwordPrompt(74306)])
+            checkEqual(closed(correlator.handle(event(directoryRequest(pid: 74306, process: "sudo")), at: t0 + 12)), again)
+        }
+        test("sudo: a prompt ends when sudo exits, once") {
+            let correlator = Correlator()
+            let shown = dialogs(correlator.handle(event(sudoPrompt(), pid: 5), at: t0))
+            _ = correlator.handle(event(sudoPrompt(), pid: 6), at: t0)
+            checkEqual(correlator.promptPids, [5, 6])
+            checkEqual(correlator.promptEnded(pid: 5, at: "gone"), [.closed(shown[0], timestamp: "gone")])
+            checkEqual(correlator.promptEnded(pid: 5, at: "gone"), [])
+            checkEqual(correlator.promptPids, [6])
+            checkEqual(correlator.expire(at: t0 + 7200), [])
+            checkEqual(correlator.promptPids, [6])
+        }
+        test("sudo: a prompt line without a pid can't be tied to a process") {
+            let found = Correlator().handle(event(sudoPrompt()), at: t0)
+            checkEqual(dialogs(found), [])
+            checkEqual(problems(found).count, 1)
+            if case .problem(let key, let text) = found.first {
+                checkEqual(key, nil)
+                check(text.hasPrefix("sudo is asking for a password in a terminal"), text)
+            }
+        }
+        test("password check: one report per process, every ten seconds at most") {
+            let correlator = Correlator()
+            let shown = dialogs(correlator.handle(event(directoryRequest(pid: 7, process: "dscl"), at: "ts"), at: t0))
+            checkEqual(shown, [Dialog(timestamp: "ts", pid: 7, name: "dscl", reason: nil, matchedBy: .nothing,
+                                      kind: .passwordCheck, check: "ODRecordVerifyPassword")])
+            checkEqual(correlator.handle(event(directoryRequest(pid: 7, process: "dscl", request: "ODNodeSetCredentials")), at: t0 + 9), [])
+            checkEqual(dialogs(correlator.handle(event(directoryRequest(pid: 8, process: "su")), at: t0 + 9)).map(\.pid), [8])
+            // A process that keeps checking every few seconds stays one report.
+            checkEqual(correlator.handle(event(directoryRequest(pid: 7, process: "dscl")), at: t0 + 18), [])
+            _ = correlator.expire(at: t0 + 60)
+            checkEqual(dialogs(correlator.handle(event(directoryRequest(pid: 7, process: "dscl")), at: t0 + 60)).map(\.pid), [7])
+        }
+        test("password given to authd: tied to its request by engine, accepted or rejected") {
+            let correlator = Correlator()
+            _ = correlator.handle(event(authorizationRequest("/usr/bin/osascript", pid: 51460, engine: 2588821)), at: t0)
+            let rejected = dialogs(correlator.handle(event(checkpwFailed(user: "nobody", engine: 2588821), at: "ts"), at: t0 + 2))
+            checkEqual(rejected, [Dialog(timestamp: "ts", pid: 51460, name: "/usr/bin/osascript", reason: nil, matchedBy: .nothing,
+                                         kind: .passwordHandover, rights: ["system.privilege.admin"], account: "nobody", accepted: false)])
+            _ = correlator.handle(event(authorizationRequest("/tmp/x", pid: 9, engine: 3)), at: t0)
+            checkEqual(dialogs(correlator.handle(event(checkpwSucceeded(user: "admin", engine: 3)), at: t0 + 1)).map(\.accepted), [true])
+            // No dialog: the request doesn't become one, and nothing closes.
+            checkEqual(correlator.handle(event(mechanism("builtin:reset-password,privileged", engine: 3)), at: t0 + 1), [])
+            checkEqual(correlator.handle(event(authorized("system.privilege.admin", engine: 3)), at: t0 + 1), [])
+        }
+        test("password given to authd: without its request, the program is unknown") {
+            let found = Correlator().handle(event(checkpwSucceeded(user: "admin", engine: 3)), at: t0)
+            checkEqual(dialogs(found), [])
+            if case .problem(let key, let text) = found.first {
+                checkEqual(key, nil)
+                check(text.hasPrefix(#"A program gave authd the password of "admin" itself, without a dialog, and authd accepted it"#), text)
+            } else {
+                check(false, "\(found)")
+            }
+        }
+        test("unreadable password lines are problems, every time") {
+            let correlator = Correlator()
+            let lines = [
+                "engine x: checkpw() returned -2; failed to authenticate user nobody (uid 1).",
+                "checkpw() succeeded, creating credential for user nobody",
+                "UID: 501, EUID: 501, PID: x, PROC: dscl ODRecordVerifyPassword request, NodeID: 1",
+            ]
+            for line in lines + lines {
+                let found = correlator.handle(event(line), at: t0)
+                checkEqual(found.count, 1)
+                if case .problem(let key, _) = found.first { checkEqual(key, nil) } else { check(false, "\(found)") }
+            }
+        }
+    }
+
     static func closing() {
         test("closing: a Touch ID dialog closes with its own request, once") {
             let correlator = Correlator()
@@ -791,6 +981,109 @@ enum Tests {
             checkEqual(cut.entries.map(\.pid), [700, 650, 1])
             checkEqual(cut.gap, .parentExited(650))
             checkEqual(cut.rebuilt, 700)
+        }
+        test("chain: from a process that exited, with what the history recorded while it ran") {
+            let now = Date().timeIntervalSince1970
+            var fake = claudeChain
+            fake.table[700] = nil
+            var dscl = recordedProcess(700, version: 7000, parentVersion: 500, ppid: 500, started: 70,
+                                       executable: "/usr/bin/dscl", command: "dscl . -authonly nobody x")
+            dscl.code = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            dscl.exited = now - 1
+            fake.history[7000] = dscl
+            // An older process that had the same pid.
+            fake.history[6900] = recordedProcess(700, version: 6900, parentVersion: 1, started: 10, executable: "/old", command: "old")
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.map(\.pid), [700, 500, 400, 965, 1])
+            checkEqual(chain.entries.map(\.exited), [true, false, false, false, false])
+            checkEqual(chain.entries[0].command, "dscl . -authonly nobody x")
+            checkEqual(chain.entries[0].executable, "/usr/bin/dscl")
+            checkEqual(chain.entries[0].code, dscl.code)
+            checkEqual(chain.entries[0].signature, nil)
+            checkEqual(chain.rebuilt, nil)
+            checkEqual(chain.gap, nil)
+            checkEqual(chain.notes, ["pid 700 had exited when the watcher looked: its line shows what the watcher saw while it ran."])
+            let lines = chainLines(chain, flagged: nil, agents: [])
+            checkEqual(lines.first, Line("    700  dscl . -authonly nobody x  (exited)", .plain))
+            // A zombie: the kernel gives its start time, but no program, code or versions.
+            var zombie = fake
+            zombie.table[700] = FakeProcess(ppid: 500, started: 70, hidesIdentity: true)
+            let unreaped = walkChain(from: 700, in: zombie)
+            checkEqual(unreaped.entries.map(\.pid), [700, 500, 400, 965, 1])
+            checkEqual(unreaped.entries.first?.exited, true)
+            checkEqual(unreaped.entries.first?.code, dscl.code)
+            checkEqual(unreaped.entries.first?.command, "dscl . -authonly nobody x")
+            // Another process, started later with the same pid, is read from the kernel.
+            zombie.table[700]?.started = 71
+            checkEqual(walkChain(from: 700, in: zombie).entries.first?.exited, false)
+            // A record from over a minute ago is of an older process with that pid.
+            var stale = fake
+            stale.history[7000]?.exited = now - 120
+            checkEqual(walkChain(from: 700, in: stale).entries.map(\.pid), [700])
+            checkEqual(walkChain(from: 700, in: stale).entries.first?.facts, nil)
+            // Outside macOS, its signature is read from its file, against the code it ran.
+            fake.history[7000]?.code = otherBuild
+            fake.table[9] = FakeProcess(ppid: 1, executable: "/usr/bin/dscl", signature: .success(FileSignature(cdhash: otherBuild.cdhash, signer: nil)))
+            check(walkChain(from: 700, in: fake).entries[0].signature != nil)
+        }
+        test("chain: a process that is exiting gets the command line the history read, for the same program") {
+            let macOS = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            var fake = claudeChain
+            fake.table[700] = FakeProcess(ppid: 500, started: 70, executable: "/usr/bin/dscl", command: "(dscl)", code: macOS,
+                                          version: 7000, uniqueID: 7_000_000)
+            fake.history[7000] = recordedProcess(700, version: 7000, parentVersion: 500, ppid: 500, started: 70,
+                                                 executable: "/usr/bin/dscl", command: "dscl . -authonly nobody x")
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.first?.command, "dscl . -authonly nobody x")
+            checkEqual(chain.entries.first?.exited, false)
+            checkEqual(chain.entries.first?.code, macOS)
+            fake.table[700]?.command = nil
+            checkEqual(walkChain(from: 700, in: fake).entries.first?.command, "dscl . -authonly nobody x")
+            // The history saw it before it ran dscl: its command line then was another program's.
+            fake.history[7000]?.executable = "/bin/sh"
+            checkEqual(walkChain(from: 700, in: fake).entries.first?.command, nil)
+            fake.history[7000]?.executable = "/usr/bin/dscl"
+            fake.table[700]?.uniqueID = 1
+            checkEqual(walkChain(from: 700, in: fake).entries.first?.command, nil)
+            // A command line it can read is the kernel's, whatever the history recorded.
+            fake.table[700]?.uniqueID = 7_000_000
+            fake.table[700]?.command = "dscl . -read /Users/x"
+            checkEqual(walkChain(from: 700, in: fake).entries.first?.command, "dscl . -read /Users/x")
+            check(isPlaceholderCommand("(Google Chrome H)") && isPlaceholderCommand("<defunct>") && !isPlaceholderCommand("dscl (x)"))
+        }
+        test("chain: from a process that exited, a parent that left first is a parent that exited") {
+            let now = Date().timeIntervalSince1970
+            var fake = detachedChain
+            fake.table[700] = nil
+            var tool = recordedProcess(700, version: 7000, parentVersion: 6500, ppid: 650, started: 70,
+                                       executable: approvedTool, command: "example-tool read TOKEN")
+            tool.exited = now - 1
+            fake.history[7000] = tool
+            fake.history[6500]?.exited = now - 5
+            let chain = walkChain(from: 700, in: fake)
+            checkEqual(chain.entries.map(\.pid), [700, 650, 600, 500, 400, 965, 1])
+            checkEqual(chain.rebuilt, 700)
+            checkEqual(chainLines(chain, flagged: nil, agents: []).filter { $0.style == .warning }.map(\.text),
+                       ["    650  /bin/zsh -c nohup example-tool read TOKEN &  (exited)"])
+            // The shell that ran it ended after it, with its command: nothing left early.
+            fake.history[6500]?.exited = now
+            let together = walkChain(from: 700, in: fake)
+            checkEqual(together.entries.map(\.pid), [700, 650, 600, 500, 400, 965, 1])
+            checkEqual(together.rebuilt, nil)
+            checkEqual(chainLines(together, flagged: nil, agents: []).filter { $0.style == .warning }, [])
+        }
+        test("chain: from a process that exited, started by launchd or without a record") {
+            var fake = FakeProcesses(table: [1: FakeProcess(ppid: 0, uid: 0, started: 1)])
+            checkEqual(walkChain(from: 40, in: fake).entries.map(\.pid), [40])
+            checkEqual(walkChain(from: 40, in: fake).notes, ["pid 40 has exited, so the chain stops there."])
+            var agent = recordedProcess(40, version: 400, parentVersion: 1, started: 5, executable: "/x", command: "x")
+            agent.exited = Date().timeIntervalSince1970
+            fake.history[400] = agent
+            let chain = walkChain(from: 40, in: fake)
+            checkEqual(chain.entries.map(\.pid), [40, 1])
+            checkEqual(chain.gap, .startedByLaunchd(40))
+            fake.history[400]?.identity.parentVersion = 77
+            checkEqual(walkChain(from: 40, in: fake).gap, .parentExited(40))
         }
         test("chain: a loop stops") {
             let chain = walkChain(from: 10, in: FakeProcesses(table: [10: FakeProcess(ppid: 11), 11: FakeProcess(ppid: 10)]))
@@ -1222,6 +1515,113 @@ enum Tests {
             check(alone.report.lines.contains { $0.style == .warning && $0.text.hasPrefix("⚠ TOUCH ID FOR ANOTHER PROGRAM") }, plainText(alone.report))
             check(!plainText(alone.report).contains("NOT AN APPROVED BUILD"), plainText(alone.report))
             checkEqual(alone.report.title, "⚠ Touch ID dialog: SecurityAgent (pid 80561)")
+        }
+        test("report: sudo's prompt in the terminal, named by the kernel") {
+            let macOS = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            var fake = claudeChain
+            fake.table[700] = FakeProcess(ppid: 650, started: 70, executable: "/usr/bin/sudo", command: "sudo -k true", code: macOS)
+            let prompt = Dialog(timestamp: "2026-12-09 15:30:41.798000+0100", pid: 700, name: nil, reason: nil, matchedBy: .nothing,
+                                kind: .terminalPassword, key: .passwordPrompt(700), account: "example-user")
+            let shown = delivery(prompt, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            check(shown.window)
+            checkEqual(shown.report.dialog, .passwordPrompt(700))
+            checkEqual(shown.report.title, "⚠ Password prompt: sudo (pid 700)")
+            let text = plainText(shown.report)
+            check(text.hasPrefix("""
+                ==== 15:30:41  Terminal password prompt for pid 700 ====
+                Asks for:        the password of "example-user", in the terminal: no dialog shows it  (from sudo's log)
+                Code hash:       ef  (from the kernel: the code that runs)
+                Part of macOS:   yes  (from the kernel)
+                """), text)
+            checkEqual(warnings(shown.report).filter { $0.hasPrefix("⚠") }, [])
+            check(shown.report.lines.contains(Line("⚠ KNOWN AGENT IN CHAIN: Claude Code, pid 600", .agent)))
+        }
+        test("report: a password check names the program from the kernel, not from opendirectoryd") {
+            var fake = claudeChain
+            fake.table[700]?.executable = "/private/tmp/example-tool"
+            fake.table[700]?.code = otherBuild
+            let passwordCheck = Dialog(timestamp: "2026-12-09 15:30:35.384354+0100", pid: 700, name: "dscl", reason: nil, matchedBy: .nothing,
+                               kind: .passwordCheck, check: "ODRecordVerifyPassword")
+            let shown = delivery(passwordCheck, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            check(shown.window)
+            checkEqual(shown.report.title, "⚠ Password check: example-tool (pid 700)")
+            checkEqual(shown.report.dialog, nil)
+            let text = plainText(shown.report)
+            check(text.contains("""
+                Checked by:      opendirectoryd (ODRecordVerifyPassword), for this process  (from opendirectoryd)
+                Process name:    "dscl"  (from opendirectoryd)
+                No dialog:       the process read the password itself, in a terminal or a window of its own, or kept it from before
+                """), text)
+            check(warnings(shown.report).contains { $0.hasPrefix("⚠ NOT AN APPROVED BUILD") }, text)
+            checkEqual(delivery(passwordCheck, chain: Chain(), approved: approvedList, agents: agents).report.title, "⚠ Password check: dscl (pid 700)")
+        }
+        test("report: a password check by a process that exited says the kernel's facts are from while it ran") {
+            var fake = claudeChain
+            fake.table[700] = nil
+            var dscl = recordedProcess(700, version: 7000, parentVersion: 500, ppid: 500, started: 70,
+                                       executable: "/usr/bin/dscl", command: "dscl . -authonly nobody x")
+            dscl.code = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            dscl.exited = Date().timeIntervalSince1970
+            fake.history[7000] = dscl
+            let passwordCheck = Dialog(timestamp: "", pid: 700, name: "dscl", reason: nil, matchedBy: .nothing, kind: .passwordCheck, check: "ODRecordVerifyPassword")
+            let report = dialogReport(passwordCheck, chain: walkChain(from: 700, in: fake), approved: approvedList, agents: agents)
+            check(report.lines.contains(Line("Code hash:       ef  (from the kernel, while it ran: the code that runs)", .field)), plainText(report))
+            check(report.lines.contains(Line("Part of macOS:   yes  (from the kernel, while it ran)", .field)))
+            check(!report.lines.contains { $0.style == .warning }, plainText(report))
+            checkEqual(report.title, "Password check: dscl (pid 700)")
+        }
+        test("report: a password given to authd is always a warning") {
+            let macOS = CodeIdentity(cdhash: "ef", valid: true, platform: true)
+            let fake = FakeProcesses(table: [
+                51460: FakeProcess(ppid: 1, started: 5, executable: "/usr/bin/osascript", command: "osascript -e x", code: macOS),
+                1: FakeProcess(ppid: 0, uid: 0, started: 1, executable: "/sbin/launchd", command: "/sbin/launchd"),
+            ])
+            var handed = Dialog(timestamp: "2026-12-09 15:30:38.579000+0100", pid: 51460, name: "/usr/bin/osascript", reason: nil,
+                                matchedBy: .nothing, kind: .passwordHandover, rights: ["system.privilege.admin"], account: "nobody", accepted: false)
+            let shown = delivery(handed, chain: walkChain(from: 51460, in: fake), approved: approvedList, agents: agents)
+            check(shown.window)
+            checkEqual(shown.report.title, "⚠ Password given to authd: osascript (pid 51460)")
+            let text = plainText(shown.report)
+            check(text.hasPrefix("""
+                ==== 15:30:38  Password check by authd for pid 51460 ====
+                Program path:    "/usr/bin/osascript"  (from authd)
+                Rights asked:    "system.privilege.admin"  (named by the program that asked)
+                Password of:     "nobody"  (named by the program)
+                Result:          authd rejected it
+                """), text)
+            check(warnings(shown.report).contains { $0.hasPrefix("⚠ PASSWORD WITHOUT A DIALOG:") }, text)
+            check(!text.contains("NOT AN APPROVED BUILD"), text)
+            handed.accepted = true
+            check(plainText(dialogReport(handed, chain: Chain(), approved: approvedList, agents: agents))
+                .contains("Result:          authd accepted it: the program knows this password"))
+        }
+        test("password check: macOS's own checkers get a line in the log, not a window") {
+            let macOS = CodeIdentity(cdhash: "44", valid: true, platform: true)
+            func chain(_ path: String, _ code: CodeIdentity?) -> Chain {
+                walkChain(from: 73502, in: FakeProcesses(table: [
+                    73502: FakeProcess(ppid: 1, executable: path, command: path, code: code),
+                    1: FakeProcess(ppid: 0, uid: 0, executable: "/sbin/launchd", command: "/sbin/launchd"),
+                ]))
+            }
+            let passwordCheck = Dialog(timestamp: "2026-12-09 14:55:44.120000+0100", pid: 73502, name: "appleaccountd", reason: nil,
+                               matchedBy: .nothing, kind: .passwordCheck, check: "ODRecordVerifyPassword")
+            for checker in macOSPasswordCheckers {
+                let quiet = delivery(passwordCheck, chain: chain(checker.path, macOS), approved: approvedList, agents: agents)
+                check(!quiet.window, checker.name)
+                checkEqual(plainText(quiet.report),
+                           "==== 14:55:44  \(checker.name), pid 73502, part of macOS, had opendirectoryd check a password (ODRecordVerifyPassword) ====")
+            }
+            let notMacOS: [(String, CodeIdentity?)] = [
+                ("/usr/libexec/appleaccountd", otherBuild), ("/usr/libexec/appleaccountd", CodeIdentity(cdhash: "44", valid: false, platform: true)),
+                ("/usr/libexec/appleaccountd", nil), ("/tmp/appleaccountd", macOS), ("/usr/bin/dscl", macOS),
+            ]
+            for (path, code) in notMacOS {
+                let shown = delivery(passwordCheck, chain: chain(path, code), approved: approvedList, agents: agents)
+                check(shown.window && shown.report.title.contains("Password check:"), "\(path) \(String(describing: code))")
+            }
+            var prompt = passwordCheck
+            prompt.kind = .terminalPassword
+            check(delivery(prompt, chain: chain("/usr/libexec/appleaccountd", macOS), approved: approvedList, agents: agents).window)
         }
         test("lock screen: only macOS's own loginwindow, drawing its own dialog") {
             let loginwindow = CodeIdentity(cdhash: "22", valid: true, platform: true)

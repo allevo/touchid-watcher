@@ -28,7 +28,8 @@ test: build/tests
 # Raises a real Touch ID dialog from a program you never approved and checks that the
 # installed watcher flagged it, then the same from a copy detached with nohup and checks
 # that its chain goes on past launchd, then a keychain dialog (click Deny) and an
-# authorization dialog (click Cancel) and checks that they were logged. Set WATCHER_LOG to check a
+# authorization dialog (click Cancel) and checks that they were logged, then sudo, dscl and
+# osascript checking a wrong password for nobody with no dialog. Set WATCHER_LOG to check a
 # watcher that writes elsewhere, E2E_TIMEOUT to close the Touch ID dialog sooner or later
 # than after 20 s.
 e2e: build/e2e/touchid-watcher-e2e
@@ -36,6 +37,7 @@ e2e: build/e2e/touchid-watcher-e2e
 	sh e2e/detached.sh build/e2e/touchid-watcher-e2e "$(or $(WATCHER_LOG),$(LOG))" 10
 	sh e2e/keychain.sh "$(or $(WATCHER_LOG),$(LOG))"
 	sh e2e/authorization.sh "$(or $(WATCHER_LOG),$(LOG))"
+	sh e2e/password.sh "$(or $(WATCHER_LOG),$(LOG))"
 
 # A sample window for this shell's own chain, without any dialog.
 demo: build/touchid-watcher
