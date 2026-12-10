@@ -37,7 +37,7 @@ You need macOS 26 (tested on Darwin 25.6), Swift from Xcode or the Command Line 
 an administrator password.
 
 ```sh
-git clone --branch v0.1.0 https://github.com/allevo/touchid-watcher.git
+git clone --branch v1.0.0 https://github.com/allevo/touchid-watcher.git
 cd touchid-watcher
 make test      # unit tests, no prompts
 make install   # builds, then copies the files with sudo
@@ -56,7 +56,7 @@ To update, check out the tag of the new release and install again:
 
 ```sh
 git fetch --tags
-git checkout v0.2.0   # the new release's tag
+git checkout v1.0.0   # the new release's tag
 make install
 ```
 

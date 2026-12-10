@@ -18,7 +18,7 @@ import Foundation
 import Security
 
 /// This release: change it before tagging the next one.
-let watcherVersion = "0.1.0"
+let watcherVersion = "1.0.0"
 
 /// Where `make install` puts this binary (BIN in the Makefile), next to the approved list.
 /// Root owns this folder and those above it on every Mac, while /usr/local/bin belongs to
