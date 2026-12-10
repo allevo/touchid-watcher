@@ -37,6 +37,8 @@ You need macOS 26 (tested on Darwin 25.6), Swift from Xcode or the Command Line 
 an administrator password.
 
 ```sh
+git clone --branch v0.1.0 https://github.com/allevo/touchid-watcher.git
+cd touchid-watcher
 make test      # unit tests, no prompts
 make install   # builds, then copies the files with sudo
 make e2e       # opens four real prompts; deny or cancel them
@@ -46,10 +48,20 @@ After the prompts, `make e2e` checks a wrong password for the `nobody` account t
 with no prompt to answer.
 
 The watcher starts at login and writes to `~/Library/Logs/touchid-watcher.log`. Run
-`make e2e` again after each macOS update.
+`make e2e` again after each macOS update. Root owns the watcher and its folder,
+`/Library/Application Support/touchid-watcher`, so a program running as you can't replace
+it.
 
-`make status` shows if the watcher is running. `make uninstall` removes it and keeps the
-log and the list of approved builds.
+To update, check out the tag of the new release and install again:
+
+```sh
+git fetch --tags
+git checkout v0.2.0   # the new release's tag
+make install
+```
+
+`make status` shows if the watcher is running and which version is installed.
+`make uninstall` removes it and keeps the log and the list of approved builds.
 
 ## Approve a build
 
@@ -58,9 +70,9 @@ part of macOS, doesn't come from the Mac App Store and isn't signed with a Devel
 A tool you compile yourself gets it. To approve one build:
 
 ```sh
-make approve FILE=path/to/program                          # uses sudo
-make approved                                              # lists the approved builds
-sudo /usr/local/bin/touchid-watcher remove path/to/program # withdraws an approval
+make approve FILE=path/to/program  # uses sudo
+make approved                      # lists the approved builds
+make remove FILE=path/to/program   # uses sudo; withdraws an approval
 ```
 
 An approval records the code hash of the file, not its path, so each rebuild needs a new

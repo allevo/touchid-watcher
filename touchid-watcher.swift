@@ -17,9 +17,18 @@ import Darwin
 import Foundation
 import Security
 
-/// Where `make install` puts this binary. Always run it with sudo by this full path: a
-/// bare `sudo touchid-watcher` may find a lookalike earlier in your PATH.
-let installedPath = "/usr/local/bin/touchid-watcher"
+/// This release: change it before tagging the next one.
+let watcherVersion = "0.1.0"
+
+/// Where `make install` puts this binary (BIN in the Makefile), next to the approved list.
+/// Root owns this folder and those above it on every Mac, while /usr/local/bin belongs to
+/// you on a Mac where Homebrew for Intel was installed: there a program running as you could
+/// replace the binary.
+let installedPath = "/Library/Application Support/touchid-watcher/touchid-watcher"
+
+/// How to run this binary as root: always by its full path, since a bare
+/// `sudo touchid-watcher` may find a lookalike earlier in your PATH.
+let rootCommand = "sudo '\(installedPath)'"
 
 // MARK: - The log
 
@@ -1908,7 +1917,7 @@ func dialogReport(_ dialog: Dialog, chain: Chain, approved: ApprovedList, agents
         if approved.approvals.isEmpty, approved.problem == nil {
             lines.append(Line("    No build is approved yet.", .warning))
         }
-        lines.append(Line("    To approve a build you trust: sudo \(installedPath) approve PATH", .quiet))
+        lines.append(Line("    To approve a build you trust: \(rootCommand) approve PATH", .quiet))
         verdict = true
     } else if let approval = assessment.approval {
         lines.append(Line("Approved build: approved \(visible(approval.approved)) as \(visible(approval.path))", .plain))
@@ -2391,6 +2400,7 @@ enum Main {
         case "approved" where rest.isEmpty: listApproved()
         case "approve" where !rest.isEmpty: approve(rest)
         case "remove" where !rest.isEmpty: remove(rest)
+        case "--version" where rest.isEmpty: print("touchid-watcher \(watcherVersion)")
         case "-h", "--help": usage(0)
         default: usage(1)
         }
@@ -2507,7 +2517,7 @@ enum Main {
     /// The approved list, for a command that changes it: only root may.
     static func editableApprovals(_ command: String) -> [Approval] {
         guard geteuid() == 0 else {
-            fail("\(command) changes the root-owned approved list: run sudo \(installedPath) \(command) ...")
+            fail("\(command) changes the root-owned approved list: run \(rootCommand) \(command) ...")
         }
         let list = loadApprovals()
         if let problem = list.problem { fail(problem) }
@@ -2520,13 +2530,16 @@ enum Main {
 
     static func usage(_ status: Int32) -> Never {
         let text = """
-            usage: touchid-watcher                  watch, with a window per dialog (the LaunchAgent runs this)
-                   touchid-watcher --demo           show a sample window, no dialog needed
-                   touchid-watcher --replay [FILE]  read recorded ndjson (default: stdin),
-                                                    e.g. from log show --style ndjson
-                   touchid-watcher approved         list the approved builds
-                   sudo \(installedPath) approve PATH...      approve the builds at these paths
-                   sudo \(installedPath) remove PATH|HASH...  withdraw approvals
+            usage: touchid-watcher                      watch, with a window per dialog (the LaunchAgent runs this)
+                   touchid-watcher --demo               show a sample window, no dialog needed
+                   touchid-watcher --replay [FILE]      read recorded ndjson (default: stdin),
+                                                        e.g. from log show --style ndjson
+                   touchid-watcher approved             list the approved builds
+                   touchid-watcher approve PATH...      approve the builds at these paths, as root
+                   touchid-watcher remove PATH|HASH...  withdraw approvals, as root
+                   touchid-watcher --version            print the version
+            Run approve and remove with sudo by the full path:
+                \(rootCommand) approve PATH
             The approved list is \(approvedListPath).
             """
         FileHandle.standardError.write(Data((text + "\n").utf8))

@@ -1,11 +1,13 @@
 LABEL   := local.touchid-watcher
-BIN     := /usr/local/bin/touchid-watcher
-PLIST   := /Library/LaunchAgents/$(LABEL).plist
 DATA    := /Library/Application Support/touchid-watcher
+# Next to the approved list, as installedPath in touchid-watcher.swift says, and not in
+# /usr/local/bin, which belongs to you on a Mac where Homebrew for Intel was installed.
+BIN     := $(DATA)/touchid-watcher
+PLIST   := /Library/LaunchAgents/$(LABEL).plist
 LOG     := $(HOME)/Library/Logs/touchid-watcher.log
 DOMAIN   = gui/$(shell id -u)
 
-.PHONY: build test e2e demo run install approve approved uninstall status clean
+.PHONY: build test e2e demo run install approve remove approved uninstall status clean
 
 build: build/touchid-watcher
 
@@ -47,15 +49,16 @@ demo: build/touchid-watcher
 run: build/touchid-watcher
 	build/touchid-watcher
 
-# Builds as you, then copies with sudo: root owns the binary, the LaunchAgent and the
-# folder of the approved list. What gets installed is whatever this checkout holds now.
+# Builds as you, then copies with sudo: root owns the LaunchAgent and the folder of the
+# approved list, which holds the binary too. What gets installed is whatever this checkout
+# holds now.
 install: build/touchid-watcher
 	@mkdir -p build "$(dir $(LOG))"
 	sed -e 's|@LABEL@|$(LABEL)|' -e 's|@BIN@|$(BIN)|' -e 's|@LOG@|$(LOG)|' launchd.plist.in > build/$(LABEL).plist
 	-launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null
-	sudo install -o root -g wheel -m 755 build/touchid-watcher $(BIN)
-	sudo install -o root -g wheel -m 644 build/$(LABEL).plist $(PLIST)
 	sudo install -d -o root -g wheel -m 755 "$(DATA)"
+	sudo install -o root -g wheel -m 755 build/touchid-watcher "$(BIN)"
+	sudo install -o root -g wheel -m 644 build/$(LABEL).plist $(PLIST)
 	launchctl bootstrap $(DOMAIN) $(PLIST) || { sleep 2; launchctl bootstrap $(DOMAIN) $(PLIST); } \
 		|| sudo launchctl bootstrap $(DOMAIN) $(PLIST)
 	@echo "installed; it logs to $(LOG)"
@@ -64,18 +67,24 @@ install: build/touchid-watcher
 # Approves the build at FILE: run it again after the program is rebuilt or updated.
 approve:
 	@test -n "$(FILE)" || { echo "usage: make approve FILE=path/to/program" >&2; exit 2; }
-	sudo $(BIN) approve "$(FILE)"
+	sudo "$(BIN)" approve "$(FILE)"
+
+# Withdraws the approval of the build at FILE, or of the build with the code hash FILE.
+remove:
+	@test -n "$(FILE)" || { echo "usage: make remove FILE=path/to/program" >&2; exit 2; }
+	sudo "$(BIN)" remove "$(FILE)"
 
 approved:
-	@$(BIN) approved
+	@"$(BIN)" approved
 
 uninstall:
 	-launchctl bootout $(DOMAIN)/$(LABEL)
-	sudo rm -f $(PLIST) $(BIN)
+	sudo rm -f $(PLIST) "$(BIN)"
 	@echo "removed; kept $(DATA)/approved.json and $(LOG)"
 
 status:
 	@launchctl print $(DOMAIN)/$(LABEL) | grep -E '^\s*(state|pid|last exit code) =' || echo "not loaded"
+	@"$(BIN)" --version 2>/dev/null || echo "not installed"
 
 clean:
 	rm -rf build
