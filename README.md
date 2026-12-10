@@ -10,6 +10,12 @@ top right corner of the screen with the process that asked and its parent proces
 to launchd. A parent that has exited, for example after `nohup my-tool &`, still appears
 in red, marked `(exited)`, under a PARENT EXITED warning, if the watcher saw it run.
 
+![The window for a Touch ID prompt raised by a program that Claude Code started](docs/screenshot.png)
+
+The window above is for a Touch ID prompt from a program built locally and never approved.
+Claude Code started it through a shell that then exited, so the window shows all three
+warnings.
+
 If a prompt appears and no window opens, deny the prompt. Unlocking the screen with Touch
 ID is the one case that never opens a window.
 
